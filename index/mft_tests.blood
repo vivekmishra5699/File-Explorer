@@ -1,0 +1,211 @@
+namespace index
+
+/// Builds NTFS records for the tests, laid out the way Windows writes them.
+pub struct RecordMaker { bytes: Vec<u8>, at: u64 }
+
+pub fn RecordMaker.new(seq: u16, flags: u16, base: u64) -> RecordMaker {
+    let bytes: Vec<u8> = Vec.filled(1024, 0)
+    bytes[0] = 'F'
+    bytes[1] = 'I'
+    bytes[2] = 'L'
+    bytes[3] = 'E'
+    std.bytes.store_u16_le_slice(mut bytes, 4, 48)
+    std.bytes.store_u16_le_slice(mut bytes, 6, 3)
+    std.bytes.store_u16_le_slice(mut bytes, 16, seq)
+    std.bytes.store_u16_le_slice(mut bytes, 20, 56)
+    std.bytes.store_u16_le_slice(mut bytes, 22, flags)
+    std.bytes.store_u64_le_slice(mut bytes, 32, base)
+    RecordMaker { bytes: move bytes, at: 56 }
+}
+
+pub fn RecordMaker.resident(mut m: RecordMaker, kind: u32, name_len: u8, value: [u8]) {
+    let head: u64 = 24 + name_len.to_u64() * 2
+    let len = (head + value.len() + 7) / 8 * 8
+    std.bytes.store_u32_le_slice(mut m.bytes, m.at, kind)
+    std.bytes.store_u32_le_slice(mut m.bytes, m.at + 4, len.to_u32())
+    m.bytes[m.at + 9] = name_len
+    std.bytes.store_u32_le_slice(mut m.bytes, m.at + 16, value.len().to_u32())
+    std.bytes.store_u16_le_slice(mut m.bytes, m.at + 20, head.to_u16())
+    for i in 0..value.len() { m.bytes[m.at + head + i] = value[i] }
+    m.at += len
+}
+
+pub fn RecordMaker.stored(mut m: RecordMaker, kind: u32, first_cluster: u64, size: u64, runs: [u8]) {
+    let len = (64 + runs.len() + 7) / 8 * 8
+    std.bytes.store_u32_le_slice(mut m.bytes, m.at, kind)
+    std.bytes.store_u32_le_slice(mut m.bytes, m.at + 4, len.to_u32())
+    m.bytes[m.at + 8] = 1
+    std.bytes.store_u64_le_slice(mut m.bytes, m.at + 16, first_cluster)
+    std.bytes.store_u16_le_slice(mut m.bytes, m.at + 32, 64)
+    std.bytes.store_u64_le_slice(mut m.bytes, m.at + 48, size)
+    for i in 0..runs.len() { m.bytes[m.at + 64 + i] = runs[i] }
+    m.at += len
+}
+
+pub fn RecordMaker.info(mut m: RecordMaker, attrs: u32, mtime: u64) {
+    let value: Vec<u8> = Vec.filled(48, 0)
+    std.bytes.store_u64_le_slice(mut value, 8, mtime)
+    std.bytes.store_u32_le_slice(mut value, 32, attrs)
+    m.resident(0x10, 0, value)
+}
+
+/// `space` is the NTFS name kind: 1 for a normal name, 2 for the short DOS one, 3 for both.
+pub fn RecordMaker.name(mut m: RecordMaker, parent: u32, parent_seq: u16, name: str, space: u8) {
+    let units = std.sys.utf8_to_utf16_nul(name)
+    let chars = units.len() - 1
+    let value: Vec<u8> = Vec.filled(66 + chars * 2, 0)
+    std.bytes.store_u64_le_slice(mut value, 0, parent.to_u64() | (parent_seq.to_u64() << 48))
+    value[64] = chars.to_u8()
+    value[65] = space
+    for i in 0..chars { std.bytes.store_u16_le_slice(mut value, 66 + i * 2, units[i]) }
+    m.resident(0x30, 0, value)
+}
+
+/// Closes the record and hides each sector's last two bytes behind the check value.
+pub fn RecordMaker.finish(move m: RecordMaker) -> Vec<u8> {
+    let bytes = m.bytes.clone()
+    std.bytes.store_u32_le_slice(mut bytes, m.at, 0xFFFF_FFFF)
+    std.bytes.store_u32_le_slice(mut bytes, 24, (m.at + 8).to_u32())
+    std.bytes.store_u16_le_slice(mut bytes, 48, 0xBEEF)
+    for i in 1..3u64 {
+        bytes[48 + i * 2] = bytes[i * 512 - 2]
+        bytes[49 + i * 2] = bytes[i * 512 - 1]
+        std.bytes.store_u16_le_slice(mut bytes, i * 512 - 2, 0xBEEF)
+    }
+    bytes
+}
+
+pub fn parse_all(records: Vec<(u32, Vec<u8>)>) -> Parsed {
+    let out = Parsed.new()
+    for r in records {
+        let bytes = r.1.clone()
+        parse_record(mut bytes, r.0, mut out)
+    }
+    out
+}
+
+priv fn name_of(p: Parsed, i: u64) -> str {
+    let n = p.names[i]
+    std.text.from_utf8_lossy(p.text.view_of()[n.at.to_u64()..n.at.to_u64() + n.len.to_u64()])
+}
+
+test "a plain file gives its name, parent, size, date and attributes" {
+    let m = RecordMaker.new(7, 1, 0)
+    m.info(0x20, 1234567)
+    m.name(40, 3, "REPORT~1.TXT", 2)
+    m.name(40, 3, "Report for Asha.txt", 1)
+    m.resident(0x80, 0, b"hello")
+    let p = parse_all([(100, m.finish())])
+    assert p.damaged == 0
+    assert p.names.len() == 1
+    assert name_of(p, 0) == "Report for Asha.txt"
+    assert p.names[0].parent == 40 && p.names[0].parent_seq == 3 && p.names[0].record == 100
+    assert p.files.len() == 1
+    assert p.files[0].size == 5 && p.files[0].mtime == 1234567 && p.files[0].attrs == 0x20
+    assert p.files[0].seq == 7
+}
+
+test "a folder is marked as one even though its attributes don't say so" {
+    let m = RecordMaker.new(1, 3, 0)
+    m.info(0, 9)
+    m.name(5, 5, "Photos", 3)
+    let p = parse_all([(50, m.finish())])
+    assert (p.files[0].attrs & ATTR_DIRECTORY) != 0
+}
+
+test "hard links give one name each" {
+    let m = RecordMaker.new(1, 1, 0)
+    m.info(0, 9)
+    m.name(40, 1, "first.dll", 3)
+    m.name(41, 1, "second.dll", 3)
+    let p = parse_all([(60, m.finish())])
+    assert p.names.len() == 2 && p.files.len() == 1
+    assert name_of(p, 0) == "first.dll" && name_of(p, 1) == "second.dll"
+    assert p.names[1].parent == 41
+}
+
+test "deleted, foreign and half-written records are skipped" {
+    let gone = RecordMaker.new(1, 0, 0)
+    gone.name(40, 1, "deleted.txt", 3)
+    let torn = RecordMaker.new(1, 1, 0)
+    torn.name(40, 1, "torn.txt", 3)
+    let torn_bytes = torn.finish()
+    torn_bytes[1022] = 0
+    let junk: Vec<u8> = Vec.filled(1024, 0xAB)
+    let p = parse_all([(70, gone.finish()), (71, torn_bytes.clone()), (72, junk.clone())])
+    assert p.names.len() == 0 && p.files.len() == 0
+    assert p.damaged == 1
+}
+
+test "bytes under the sector check values are restored" {
+    // The name is long enough to cross the first sector's end.
+    let m = RecordMaker.new(1, 1, 0)
+    m.info(0, 9)
+    let long = "x".repeat(170)
+    let name = "${long}-end.txt"
+    m.name(40, 1, name, 1)
+    let p = parse_all([(80, m.finish())])
+    assert p.damaged == 0
+    assert name_of(p, 0) == name
+}
+
+test "extension records add names and sizes to their base record" {
+    let ext = RecordMaker.new(2, 1, 90 | (4 << 48))
+    ext.name(40, 1, "spilled.bin", 1)
+    ext.stored(0x80, 0, 5_000_000_000, [0x11, 0x08, 0x10, 0x00])
+    let later = RecordMaker.new(2, 1, 90 | (4 << 48))
+    later.stored(0x80, 4096, 0, [0x11, 0x08, 0x10, 0x00])
+    let p = parse_all([(200, ext.finish()), (201, later.finish())])
+    assert p.files.len() == 0
+    assert p.names.len() == 1 && p.names[0].record == 90
+    assert p.sizes.len() == 1 && p.sizes[0].record == 90 && p.sizes[0].size == 5_000_000_000
+}
+
+test "named streams don't change a file's size" {
+    let m = RecordMaker.new(1, 1, 0)
+    m.info(0, 9)
+    m.name(40, 1, "download.zip", 3)
+    m.stored(0x80, 0, 777, [0x11, 0x08, 0x10, 0x00])
+    m.resident(0x80, 15, b"[ZoneTransfer]")
+    let p = parse_all([(90, m.finish())])
+    assert p.files[0].size == 777
+}
+
+test "names beyond ASCII keep every character, even broken ones" {
+    let m = RecordMaker.new(1, 1, 0)
+    m.name(40, 1, "\u{e9}\u{4e2d}\u{1F600}.txt", 1)
+    let p = parse_all([(90, m.finish())])
+    assert name_of(p, 0) == "\u{e9}\u{4e2d}\u{1F600}.txt"
+    let lone: Vec<u8> = [0x3D, 0xD8, 0x41, 0x00]
+    let out: Vec<u8> = []
+    push_utf16(lone, 0, 2, mut out)
+    assert out == std.utf16.utf16_to_wtf8([0xD83D, 0x41])
+}
+
+test "run lists decode, with backward steps and sparse runs" {
+    let runs = decode_runs([0x21, 0x18, 0x34, 0x56, 0x11, 0x10, 0xF0, 0x01, 0x05, 0x00])
+    assert runs.len() == 3
+    assert runs[0] == Extent { start: 0x5634, count: 0x18, sparse: false }
+    assert runs[1] == Extent { start: 0x5624, count: 0x10, sparse: false }
+    assert runs[2] == Extent { start: 0, count: 5, sparse: true }
+    assert decode_runs([0x21, 0x18]).len() == 0
+    assert decode_runs([0x11, 0x10, 0xF0, 0x00]).len() == 0
+}
+
+test "the records that describe a fragmented $MFT are found" {
+    let m = RecordMaker.new(1, 1, 0)
+    let list: Vec<u8> = Vec.filled(96, 0)
+    for i in 0..3u64 {
+        std.bytes.store_u32_le_slice(mut list, i * 32, if i == 0 { 0x10 } else { 0x80 })
+        std.bytes.store_u16_le_slice(mut list, i * 32 + 4, 32)
+        std.bytes.store_u64_le_slice(mut list, i * 32 + 16, (i * 7) | (1 << 48))
+    }
+    m.resident(0x20, 0, list)
+    m.stored(0x80, 0, 1 << 30, [0x11, 0x08, 0x10, 0x00])
+    let rec = m.finish()
+    assert apply_fixups(mut rec)
+    assert listed_data_records(resident_attribute_list(rec)) == [7, 14]
+    let .Some(data) = stored_data(rec) else { assert false; return }
+    assert data.len == 1 << 30 && data.first_cluster == 0 && data.extents.len() == 1
+    assert stored_attribute_list(rec) is .None
+}

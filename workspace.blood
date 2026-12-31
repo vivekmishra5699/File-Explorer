@@ -1,0 +1,5 @@
+/// Fast Explorer: a Windows file explorer with instant name search.
+Workspace {
+    members: ["index", "bench"]
+    toolchain: "0.0.28"
+}

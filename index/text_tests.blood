@@ -1,0 +1,62 @@
+namespace index
+
+priv fn natural(a: str, b: str) -> Ordering {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    cmp_natural(x, y)
+}
+
+priv fn glob(pattern: str, name: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let n = std.bytes.of_str(name)
+    glob_matches(p, n)
+}
+
+test "numbers in names sort by value" {
+    assert natural("photo 2.jpg", "photo 10.jpg") == .Less
+    assert natural("photo 10.jpg", "photo 2.jpg") == .Greater
+    assert natural("a007", "a7") == .Less
+    assert natural("A", "b") == .Less
+    assert natural("same", "same") == .Equal
+    assert natural("99999999999999999999999", "100000000000000000000000") == .Less
+}
+
+test "patterns match whole names" {
+    assert glob("*.pdf", "Report.PDF")
+    assert !glob("*.pdf", "report.pdf.tmp")
+    assert glob("img_????.jpg", "IMG_0042.JPG")
+    assert !glob("img_????.jpg", "IMG_042.jpg")
+    assert glob("*a*b*c*", "xxaxxbxxbxxc")
+    assert !glob("*a*b*c*", "xxaxxcxxb")
+    assert glob("caf?", "caf\u{e9}")
+    assert glob("*", "")
+    assert !glob("?", "")
+}
+
+test "folding follows Unicode for names beyond ASCII" {
+    let upper = std.bytes.of_str("\u{c9}COLE.TXT")
+    let lower = std.bytes.of_str("\u{e9}cole.txt")
+    assert fold_name(upper) == lower
+    let plain = std.bytes.of_str("README.md")
+    assert fold_name(plain) == std.bytes.of_str("readme.md")
+}
+
+test "containment ignores ASCII case" {
+    let name = std.bytes.of_str("Quarterly Report.XLSX")
+    for q in ["quarterly", "report", ".xlsx", "y r", "quarterly report.xlsx"] {
+        assert contains_folded(name, std.bytes.of_str(q))
+    }
+    assert !contains_folded(name, std.bytes.of_str("reports"))
+    assert !contains_folded(std.bytes.of_str("ab"), std.bytes.of_str("abc"))
+}
+
+test "the sort key agrees with the full order" {
+    let names: Vec<str> = ["", "a", "A.txt", "abcdefgh", "ABCDEFGHi", "zeta", "0", "_x"]
+    for a in names {
+        for b in names {
+            let x = std.bytes.of_str(a)
+            let y = std.bytes.of_str(b)
+            if sort_key(x) < sort_key(y) { assert cmp_folded(x, y) == .Less }
+        }
+    }
+}

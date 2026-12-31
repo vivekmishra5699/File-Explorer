@@ -1,0 +1,588 @@
+/// The index file: every name on every drive, sorted, in one block of bytes.
+///
+/// The file is a set of flat columns that `fx.exe` maps straight into memory. An entry is one name;
+/// a file with three hard links has three entries. Entries are numbered in name order, so everything
+/// starting with the same letters sits together and search results come out already sorted.
+namespace index
+
+pub const SNAPSHOT_MAGIC: u64 = 0x3158_4544_4E49_5846
+pub const SNAPSHOT_VERSION: u32 = 1
+pub const NO_ENTRY: u32 = 0xFFFF_FFFF
+/// A parent at or above this is the root of a drive; the low bits say which one.
+pub const ROOT_PARENT: u32 = 0xFFFF_FFC0
+/// Zero bytes after the last name, so a 32-byte load never runs off the end.
+pub const NAME_PADDING: u64 = 64
+/// One step of the table that maps a position in the names to an entry.
+pub const NAME_BLOCK: u64 = 1024
+
+const HEADER_SIZE: u64 = 4096
+const SECTIONS_AT: u64 = 64
+const VOLUMES_AT: u64 = 1024
+const VOLUME_SIZE: u64 = 64
+const MAX_VOLUMES: u64 = 26
+const LINKED: u32 = 0x8000_0000
+/// File attributes use the low 27 bits; the drive number sits above them.
+const VOLUME_SHIFT: u32 = 27
+const ATTR_MASK: u32 = 0x07FF_FFFF
+
+const S_NAMES: u64 = 0
+const S_STARTS: u64 = 1
+const S_PARENTS: u64 = 2
+const S_RECORDS: u64 = 3
+const S_INFO: u64 = 4
+const S_SIZES: u64 = 5
+const S_TIMES: u64 = 6
+const S_BLOCKS: u64 = 7
+const S_SLOTS: u64 = 8
+const S_LINKS: u64 = 9
+const S_ODD_IDS: u64 = 10
+const S_ODD_STARTS: u64 = 11
+const S_ODD_NAMES: u64 = 12
+const SECTION_COUNT: u64 = 13
+
+/// Everything read from one drive.
+pub struct VolumeScan {
+    /// Drive letter, upper case.
+    letter: u8
+    serial: u64
+    /// The change journal's id and the position to follow it from.
+    journal: u64
+    next_usn: u64
+    parts: Vec<Parsed>
+}
+
+@derive(Copy)
+pub struct VolumeInfo {
+    letter: u8
+    serial: u64
+    journal: u64
+    next_usn: u64
+    first_slot: u32
+    slots: u32
+}
+
+pub struct BadSnapshot { why: str }
+
+// ---- building ----
+
+const ABSENT: u8 = 0
+const FILE: u8 = 1
+const FOLDER: u8 = 2
+const REACHED: u8 = 3
+const LOST: u8 = 4
+
+/// One drive's records, joined from all the pieces.
+priv struct Records {
+    attrs: Vec<u32>
+    sizes: Vec<u64>
+    times: Vec<u64>
+    seqs: Vec<u16>
+    parents: Vec<u32>
+    parent_seqs: Vec<u16>
+    state: Vec<u8>
+}
+
+priv fn join_records(v: VolumeScan) -> Records {
+    let top: u64 = ROOT_RECORD.to_u64()
+    for p in v.parts {
+        for f in p.files { if f.record > top { top = f.record.to_u64() } }
+    }
+    let n = top + 1
+    let r = Records {
+        attrs: Vec.filled(n, 0), sizes: Vec.filled(n, 0), times: Vec.filled(n, 0), seqs: Vec.filled(n, 0)
+        parents: Vec.filled(n, NO_ENTRY), parent_seqs: Vec.filled(n, 0), state: Vec.filled(n, ABSENT)
+    }
+    for p in v.parts {
+        for f in p.files {
+            let i = f.record.to_u64()
+            r.attrs[i] = f.attrs
+            r.sizes[i] = f.size
+            r.times[i] = f.mtime
+            r.seqs[i] = f.seq
+            r.state[i] = if (f.attrs & ATTR_DIRECTORY) != 0 { FOLDER } else { FILE }
+        }
+    }
+    for p in v.parts {
+        for s in p.sizes { if s.record < n { r.sizes[s.record.to_u64()] = s.size } }
+        for m in p.names {
+            if m.record < n && r.state[m.record.to_u64()] == FOLDER {
+                r.parents[m.record.to_u64()] = m.parent
+                r.parent_seqs[m.record.to_u64()] = m.parent_seq
+            }
+        }
+    }
+    r.state[ROOT_RECORD.to_u64()] = REACHED
+    r
+}
+
+/// Whether the folder `record` hangs off the drive's root. Remembers the answer for every folder
+/// on the way up.
+priv fn reaches_root(mut r: Records, record: u32, seq: u16) -> bool {
+    let at = record.to_u64()
+    if at >= r.state.len() || (record != ROOT_RECORD && r.seqs[at] != seq) { return false }
+    if r.state[at] == REACHED { return true }
+    if r.state[at] != FOLDER { return false }
+    let trail: Vec<u64> = []
+    let result = LOST
+    let cur = at
+    loop {
+        if r.state[cur] == REACHED { result = REACHED; break }
+        if r.state[cur] != FOLDER || trail.len() > 4096 || cur < FIRST_USER_RECORD { break }
+        trail.push(cur)
+        let up = r.parents[cur].to_u64()
+        if up >= r.state.len() { break }
+        if up != ROOT_RECORD && r.seqs[up] != r.parent_seqs[cur] { break }
+        cur = up
+    }
+    for t in trail { r.state[t] = result }
+    result == REACHED
+}
+
+/// A name waiting to be sorted.
+@derive(Copy)
+priv struct Pick {
+    key: u64
+    part: u32
+    name: u32
+}
+
+@derive(Copy)
+priv struct PartAt { volume: u32, part: u32 }
+
+priv fn picked_name(vols: Vec<VolumeScan>, parts: Vec<PartAt>, p: Pick) -> RawName {
+    let at = parts[p.part.to_u64()]
+    vols[at.volume.to_u64()].parts[at.part.to_u64()].names[p.name.to_u64()]
+}
+
+priv fn picked_text(vols: Vec<VolumeScan>, parts: Vec<PartAt>, p: Pick) -> [u8] from { vols } {
+    let at = parts[p.part.to_u64()]
+    let n = picked_name(vols, parts, p)
+    let from = n.at.to_u64()
+    vols[at.volume.to_u64()].parts[at.part.to_u64()].text.view_of()[from..from + n.len.to_u64()]
+}
+
+priv fn cmp_picks(vols: Vec<VolumeScan>, parts: Vec<PartAt>, a: Pick, b: Pick) -> Ordering {
+    if a.key != b.key { return if a.key < b.key { .Less } else { .Greater } }
+    let names = cmp_folded(picked_text(vols, parts, a), picked_text(vols, parts, b))
+    if names != .Equal { return names }
+    if a.part != b.part { return if a.part < b.part { .Less } else { .Greater } }
+    if a.name == b.name { .Equal } else if a.name < b.name { .Less } else { .Greater }
+}
+
+/// Splits the names into groups by key, so each group can be sorted on its own thread.
+priv fn split_by_key(picks: Vec<Pick>, groups: u64) -> Vec<Vec<Pick>> {
+    let samples: Vec<u64> = []
+    let step = picks.len() / (groups * 32) + 1
+    let i: u64 = 0
+    while i < picks.len() {
+        samples.push(picks[i].key)
+        i += step
+    }
+    samples.sort_u64()
+    let cuts: Vec<u64> = []
+    for g in 1..groups {
+        let at = g * samples.len() / groups
+        if at < samples.len() && (cuts.len() == 0 || cuts[cuts.len() - 1] != samples[at]) { cuts.push(samples[at]) }
+    }
+    let out: Vec<Vec<Pick>> = []
+    for _ in 0..cuts.len() + 1 { out.push(Vec.with_capacity(picks.len() / (cuts.len() + 1) + 16)) }
+    for p in picks {
+        let lo: u64 = 0
+        let hi = cuts.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cuts[mid] <= p.key { lo = mid + 1 } else { hi = mid }
+        }
+        out[lo].push(p)
+    }
+    out
+}
+
+/// The columns of one sorted group.
+priv struct Columns {
+    names: std.bytes.Bytes
+    starts: std.bytes.Bytes
+    parents: std.bytes.Bytes
+    records: std.bytes.Bytes
+    info: std.bytes.Bytes
+    sizes: std.bytes.Bytes
+    times: std.bytes.Bytes
+    blocks: std.bytes.Bytes
+    odd_ids: Vec<u32>
+    odd_names: Vec<Vec<u8>>
+}
+
+priv struct SortedGroup { picks: Vec<Pick>, bytes: u64 }
+
+@derive(Copy)
+priv struct GroupAt { group: u64, first_entry: u64, first_byte: u64 }
+
+/// Builds the index file from everything read off the drives. The result is a list of chunks to
+/// write one after another.
+pub fn build_snapshot(vols: Vec<VolumeScan>, generation: u64, built_at: u64) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let parts: Vec<PartAt> = []
+    let records: Vec<Records> = []
+    let picks: Vec<Pick> = []
+    let infos: Vec<VolumeInfo> = []
+    let slots: u64 = 0
+    for v in 0..vols.len() {
+        let joined = join_records(vols[v])
+        for p in 0..vols[v].parts.len() {
+            let here = parts.len().to_u32()
+            parts.push(PartAt { volume: v.to_u32(), part: p.to_u32() })
+            let part = vols[v].parts[p]
+            for i in 0..part.names.len() {
+                let n = part.names[i]
+                let at = n.record.to_u64()
+                if n.record < FIRST_USER_RECORD || at >= joined.state.len() || joined.state[at] == ABSENT { continue }
+                if !reaches_root(mut joined, n.parent, n.parent_seq) { continue }
+                if joined.state[at] != FILE && !reaches_root(mut joined, n.record, joined.seqs[at]) { continue }
+                let from = n.at.to_u64()
+                let key = sort_key(part.text.view_of()[from..from + n.len.to_u64()])
+                picks.push(Pick { key, part: here, name: i.to_u32() })
+            }
+        }
+        infos.push(VolumeInfo {
+            letter: vols[v].letter, serial: vols[v].serial, journal: vols[v].journal, next_usn: vols[v].next_usn
+            first_slot: slots.to_u32(), slots: joined.state.len().to_u32()
+        })
+        slots += joined.state.len()
+        records.push(move joined)
+    }
+
+    let groups = split_by_key(picks, 64)
+    let sorted: Vec<SortedGroup> = std.tasks.par_map_dynamic(groups, 1, { g =>
+        let mine = g.clone()
+        mine.sort_by { a, b => cmp_picks(vols, parts, a, b) }
+        let bytes: u64 = 0
+        for p in mine { bytes += picked_name(vols, parts, p).len.to_u64() + 1 }
+        SortedGroup { picks: move mine, bytes }
+    })
+
+    // Number the entries, and note which entry each record became.
+    let slot_entry: Vec<u32> = Vec.filled(slots, NO_ENTRY)
+    let extra: Vec<u64> = []
+    let places: Vec<GroupAt> = []
+    let entry: u64 = 0
+    let bytes: u64 = 0
+    for g in 0..sorted.len() {
+        places.push(GroupAt { group: g, first_entry: entry, first_byte: bytes })
+        bytes += sorted[g].bytes
+        for p in sorted[g].picks {
+            let v = parts[p.part.to_u64()].volume.to_u64()
+            let slot = infos[v].first_slot.to_u64() + picked_name(vols, parts, p).record.to_u64()
+            if slot_entry[slot] == NO_ENTRY { slot_entry[slot] = entry.to_u32() } else { extra.push((slot << 32) | entry) }
+            entry += 1
+        }
+    }
+    let links = group_links(mut slot_entry, mut extra)
+
+    let columns: Vec<Columns> = std.tasks.par_map_dynamic(places, 1, { at =>
+        write_columns(vols, parts, records, infos, slot_entry, sorted[at.group], at)
+    })
+    assemble(columns, infos, slot_entry, links, entry, bytes, generation, built_at)
+}
+
+/// Files with several names get a list of their entries: a count, then the entries.
+priv fn group_links(mut slot_entry: Vec<u32>, mut extra: Vec<u64>) -> Vec<u32> {
+    extra.sort_u64()
+    let links: Vec<u32> = []
+    let i: u64 = 0
+    while i < extra.len() {
+        let slot = extra[i] >> 32
+        let at = links.len()
+        links.push(0)
+        links.push(slot_entry[slot])
+        while i < extra.len() && (extra[i] >> 32) == slot {
+            links.push((extra[i] & 0xFFFF_FFFF).to_u32())
+            i += 1
+        }
+        links[at] = (links.len() - at - 1).to_u32()
+        slot_entry[slot] = LINKED | at.to_u32()
+    }
+    links
+}
+
+priv fn write_columns(vols: Vec<VolumeScan>, parts: Vec<PartAt>, records: Vec<Records>, infos: Vec<VolumeInfo>, slot_entry: Vec<u32>, group: SortedGroup, at: GroupAt) -> Columns {
+    let n = group.picks.len()
+    let c = Columns {
+        names: std.bytes.Bytes.with_capacity(group.bytes)
+        starts: std.bytes.Bytes.with_capacity(n * 4), parents: std.bytes.Bytes.with_capacity(n * 4)
+        records: std.bytes.Bytes.with_capacity(n * 4), info: std.bytes.Bytes.with_capacity(n * 4)
+        sizes: std.bytes.Bytes.with_capacity(n * 8), times: std.bytes.Bytes.with_capacity(n * 8)
+        blocks: std.bytes.Bytes.with_capacity(group.bytes / 256 + 8), odd_ids: [], odd_names: []
+    }
+    let boundary = (at.first_byte + NAME_BLOCK - 1) / NAME_BLOCK * NAME_BLOCK
+    let entry = at.first_entry
+    for p in group.picks {
+        let v = parts[p.part.to_u64()].volume.to_u64()
+        let name = picked_name(vols, parts, p)
+        let text = picked_text(vols, parts, p)
+        let start = at.first_byte + c.names.len()
+        c.starts.push_u32_le(start.to_u32())
+        c.names.push_bytes(text)
+        c.names.push_byte(0)
+        while boundary < start + text.len() + 1 {
+            c.blocks.push_u32_le(entry.to_u32())
+            boundary += NAME_BLOCK
+        }
+        let up = slot_entry[infos[v].first_slot.to_u64() + name.parent.to_u64()]
+        // A folder has one name, so its slot is never a list of links.
+        c.parents.push_u32_le(if name.parent == ROOT_RECORD { ROOT_PARENT | v.to_u32() } else { up })
+        c.records.push_u32_le(name.record)
+        let r = name.record.to_u64()
+        c.info.push_u32_le((records[v].attrs[r] & ATTR_MASK) | (v.to_u32() << VOLUME_SHIFT))
+        let folder = (records[v].attrs[r] & ATTR_DIRECTORY) != 0
+        c.sizes.push_u64_le(if folder { 0 } else { records[v].sizes[r] })
+        c.times.push_u64_le(records[v].times[r])
+        if std.bytes.find_non_ascii(text, 0, text.len()) < text.len() {
+            let folded = fold_name(text)
+            if folded != fold_ascii(text) {
+                c.odd_ids.push(entry.to_u32())
+                c.odd_names.push(move folded)
+            }
+        }
+        entry += 1
+    }
+    c
+}
+
+priv fn u32_bytes(xs: Vec<u32>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 4)
+    for x in xs { b.push_u32_le(x) }
+    b
+}
+
+/// Collects chunks and records where each section starts and ends.
+priv struct Layout { chunks: Vec<std.bytes.Bytes>, at: u64, sections: Vec<(u64, u64)>, open_at: u64 }
+
+priv fn Layout.add(mut l: Layout, move b: std.bytes.Bytes) {
+    l.at += b.len()
+    l.chunks.push(move b)
+}
+
+/// Ends a section, then pads so the next one starts on a 64-byte line.
+priv fn Layout.end(mut l: Layout) {
+    l.sections.push((l.open_at, l.at - l.open_at))
+    let gap = (64 - l.at % 64) % 64
+    if gap > 0 {
+        let pad = std.bytes.Bytes.new()
+        pad.resize(gap, 0)
+        l.add(move pad)
+    }
+    l.open_at = l.at
+}
+
+priv fn assemble(move columns: Vec<Columns>, infos: Vec<VolumeInfo>, slot_entry: Vec<u32>, links: Vec<u32>, count: u64, name_bytes: u64, generation: u64, built_at: u64) -> Vec<std.bytes.Bytes> {
+    let l = Layout { chunks: [], at: HEADER_SIZE, sections: [], open_at: HEADER_SIZE }
+    let odd_ids: Vec<u32> = []
+    let odd_starts: Vec<u32> = []
+    let odd_names = std.bytes.Bytes.new()
+    for c in columns {
+        for i in 0..c.odd_ids.len() {
+            odd_ids.push(c.odd_ids[i])
+            odd_starts.push(odd_names.len().to_u32())
+            odd_names.push_bytes(c.odd_names[i])
+        }
+    }
+    odd_starts.push(odd_names.len().to_u32())
+    let starts: Vec<std.bytes.Bytes> = []
+    let parents: Vec<std.bytes.Bytes> = []
+    let records: Vec<std.bytes.Bytes> = []
+    let info: Vec<std.bytes.Bytes> = []
+    let sizes: Vec<std.bytes.Bytes> = []
+    let times: Vec<std.bytes.Bytes> = []
+    let blocks: Vec<std.bytes.Bytes> = []
+    for c in move columns {
+        let Columns { names: c_names, starts: c_starts, parents: c_parents, records: c_records, info: c_info, sizes: c_sizes, times: c_times, blocks: c_blocks, .. } = move c
+        l.add(move c_names)
+        starts.push(move c_starts)
+        parents.push(move c_parents)
+        records.push(move c_records)
+        info.push(move c_info)
+        sizes.push(move c_sizes)
+        times.push(move c_times)
+        blocks.push(move c_blocks)
+    }
+    let pad = std.bytes.Bytes.new()
+    pad.resize(NAME_PADDING, 0)
+    l.add(move pad)
+    l.end()
+    for b in move starts { l.add(move b) }
+    let last = std.bytes.Bytes.new()
+    last.push_u32_le(name_bytes.to_u32())
+    l.add(move last)
+    l.end()
+    for b in move parents { l.add(move b) }
+    l.end()
+    for b in move records { l.add(move b) }
+    l.end()
+    for b in move info { l.add(move b) }
+    l.end()
+    for b in move sizes { l.add(move b) }
+    l.end()
+    for b in move times { l.add(move b) }
+    l.end()
+    for b in move blocks { l.add(move b) }
+    l.end()
+    l.add(u32_bytes(slot_entry))
+    l.end()
+    l.add(u32_bytes(links))
+    l.end()
+    l.add(u32_bytes(odd_ids))
+    l.end()
+    l.add(u32_bytes(odd_starts))
+    l.end()
+    l.add(move odd_names)
+    l.end()
+
+    let out: Vec<std.bytes.Bytes> = []
+    out.push(write_header(l, infos, count, generation, built_at))
+    out.append_move(move l.chunks)
+    out
+}
+
+priv fn write_header(l: Layout, infos: Vec<VolumeInfo>, count: u64, generation: u64, built_at: u64) -> std.bytes.Bytes {
+    let h: Vec<u8> = Vec.filled(HEADER_SIZE, 0)
+    std.bytes.store_u64_le_slice(mut h, 0, SNAPSHOT_MAGIC)
+    std.bytes.store_u32_le_slice(mut h, 8, SNAPSHOT_VERSION)
+    std.bytes.store_u32_le_slice(mut h, 12, count.to_u32())
+    std.bytes.store_u64_le_slice(mut h, 16, generation)
+    std.bytes.store_u64_le_slice(mut h, 24, built_at)
+    std.bytes.store_u32_le_slice(mut h, 32, infos.len().to_u32())
+    std.bytes.store_u64_le_slice(mut h, 40, l.at)
+    for i in 0..l.sections.len() {
+        std.bytes.store_u64_le_slice(mut h, SECTIONS_AT + i * 16, l.sections[i].0)
+        std.bytes.store_u64_le_slice(mut h, SECTIONS_AT + i * 16 + 8, l.sections[i].1)
+    }
+    for i in 0..infos.len() {
+        let at = VOLUMES_AT + i * VOLUME_SIZE
+        h[at] = infos[i].letter
+        std.bytes.store_u32_le_slice(mut h, at + 4, infos[i].first_slot)
+        std.bytes.store_u32_le_slice(mut h, at + 8, infos[i].slots)
+        std.bytes.store_u64_le_slice(mut h, at + 16, infos[i].journal)
+        std.bytes.store_u64_le_slice(mut h, at + 24, infos[i].next_usn)
+        std.bytes.store_u64_le_slice(mut h, at + 32, infos[i].serial)
+    }
+    std.bytes.Bytes.from_vec(move h)
+}
+
+// ---- reading ----
+
+/// A read-only look at an index file held in memory.
+pub struct Index {
+    count: u64
+    generation: u64
+    built_at: u64
+    volumes: Vec<VolumeInfo>
+    names: [u8]
+    starts: [u8]
+    parents: [u8]
+    records: [u8]
+    info: [u8]
+    sizes: [u8]
+    times: [u8]
+    blocks: [u8]
+    slots: [u8]
+    links: [u8]
+    odd_ids: [u8]
+    odd_starts: [u8]
+    odd_names: [u8]
+}
+
+priv fn section(data: [u8], which: u64, want: u64) -> [u8] from { data } fails { BadSnapshot } {
+    let at = std.bytes.load_u64_le(data, SECTIONS_AT + which * 16)
+    let len = std.bytes.load_u64_le(data, SECTIONS_AT + which * 16 + 8)
+    if at > data.len() || len > data.len() - at || len < want { fail BadSnapshot { why: "section $which is cut short" } }
+    data[at..at + len]
+}
+
+/// Checks the header and finds the columns. Costs the same however large the index is.
+pub fn Index.open(data: [u8]) -> Index from { data } fails { BadSnapshot } {
+    if data.len() < HEADER_SIZE { fail BadSnapshot { why: "the file is too short" } }
+    if std.bytes.load_u64_le(data, 0) != SNAPSHOT_MAGIC { fail BadSnapshot { why: "not an index file" } }
+    if std.bytes.load_u32_le(data, 8) != SNAPSHOT_VERSION { fail BadSnapshot { why: "written by another version" } }
+    if std.bytes.load_u64_le(data, 40) != data.len() { fail BadSnapshot { why: "the file is incomplete" } }
+    let count = std.bytes.load_u32_le(data, 12).to_u64()
+    let volume_count = std.bytes.load_u32_le(data, 32).to_u64()
+    if volume_count > MAX_VOLUMES { fail BadSnapshot { why: "too many drives" } }
+    let volumes: Vec<VolumeInfo> = []
+    let slots: u64 = 0
+    for i in 0..volume_count {
+        let at = VOLUMES_AT + i * VOLUME_SIZE
+        let v = VolumeInfo {
+            letter: data[at]
+            first_slot: std.bytes.load_u32_le(data, at + 4), slots: std.bytes.load_u32_le(data, at + 8)
+            journal: std.bytes.load_u64_le(data, at + 16), next_usn: std.bytes.load_u64_le(data, at + 24)
+            serial: std.bytes.load_u64_le(data, at + 32)
+        }
+        slots = v.first_slot.to_u64() + v.slots.to_u64()
+        volumes.push(v)
+    }
+    Index {
+        count
+        generation: std.bytes.load_u64_le(data, 16)
+        built_at: std.bytes.load_u64_le(data, 24)
+        volumes: move volumes
+        names: section(data, S_NAMES, NAME_PADDING)?
+        starts: section(data, S_STARTS, (count + 1) * 4)?
+        parents: section(data, S_PARENTS, count * 4)?
+        records: section(data, S_RECORDS, count * 4)?
+        info: section(data, S_INFO, count * 4)?
+        sizes: section(data, S_SIZES, count * 8)?
+        times: section(data, S_TIMES, count * 8)?
+        blocks: section(data, S_BLOCKS, 0)?
+        slots: section(data, S_SLOTS, slots * 4)?
+        links: section(data, S_LINKS, 0)?
+        odd_ids: section(data, S_ODD_IDS, 0)?
+        odd_starts: section(data, S_ODD_STARTS, 4)?
+        odd_names: section(data, S_ODD_NAMES, 0)?
+    }
+}
+
+@inline(always)
+pub fn Index.start(ix: Index, e: u64) -> u64 { std.bytes.load_u32_le(ix.starts, e * 4).to_u64() }
+
+pub fn Index.name(ix: Index, e: u64) -> [u8] from { ix } { ix.names[ix.start(e)..ix.start(e + 1) - 1] }
+
+@inline(always)
+pub fn Index.parent(ix: Index, e: u64) -> u32 { std.bytes.load_u32_le(ix.parents, e * 4) }
+
+pub fn Index.record(ix: Index, e: u64) -> u32 { std.bytes.load_u32_le(ix.records, e * 4) }
+
+pub fn Index.attrs(ix: Index, e: u64) -> u32 { std.bytes.load_u32_le(ix.info, e * 4) & ATTR_MASK }
+
+pub fn Index.volume(ix: Index, e: u64) -> u32 { std.bytes.load_u32_le(ix.info, e * 4) >> VOLUME_SHIFT }
+
+pub fn Index.size(ix: Index, e: u64) -> u64 { std.bytes.load_u64_le(ix.sizes, e * 8) }
+
+pub fn Index.mtime(ix: Index, e: u64) -> u64 { std.bytes.load_u64_le(ix.times, e * 8) }
+
+/// Every entry of one file, by drive number and record number.
+pub fn Index.entries_of(ix: Index, volume: u32, record: u32) -> Vec<u32> {
+    if volume >= ix.volumes.len() { return [] }
+    let v = ix.volumes[volume.to_u64()]
+    if record >= v.slots { return [] }
+    let found = std.bytes.load_u32_le(ix.slots, (v.first_slot.to_u64() + record.to_u64()) * 4)
+    if found == NO_ENTRY { return [] }
+    if (found & LINKED) == 0 { return [found] }
+    let at = (found & ~LINKED).to_u64()
+    let n = std.bytes.load_u32_le(ix.links, at * 4).to_u64()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.bytes.load_u32_le(ix.links, (at + 1 + i) * 4)) }
+    out
+}
+
+/// The first entry whose name isn't before `folded` (`past: false`), or the first one after every
+/// name that starts with `folded` (`past: true`).
+pub fn Index.bound(ix: Index, folded: [u8], past: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = ix.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let name = ix.name(mid)
+        let before = if past && starts_with_folded(name, folded) { true } else { cmp_folded(name, folded) == .Less }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

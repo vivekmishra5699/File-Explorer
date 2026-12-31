@@ -1,0 +1,6 @@
+/// `index`: the file index, with no Windows calls: NTFS record parsing, the snapshot file format,
+/// the change log and the name search. Everything here is testable from plain bytes.
+Package {
+    name: "index"
+    caps: [.Scheduler]
+}

@@ -1,0 +1,291 @@
+/// Reads NTFS file records (the entries of `$MFT`) from raw bytes.
+///
+/// A file's names, dates and size usually sit in one record. When they don't fit, NTFS spills them
+/// into extension records that point back at the base record, so names and sizes are collected
+/// separately and joined by record number in `build_snapshot`.
+namespace index
+
+/// The record number of a drive's root folder.
+pub const ROOT_RECORD: u32 = 5
+/// Records below this belong to NTFS itself (`$MFT`, `$LogFile` and so on).
+pub const FIRST_USER_RECORD: u32 = 24
+
+pub const ATTR_DIRECTORY: u32 = 0x10
+pub const ATTR_REPARSE: u32 = 0x400
+
+const RECORD_IN_USE: u16 = 1
+const RECORD_IS_DIRECTORY: u16 = 2
+const NAME_DOS_ONLY: u8 = 2
+const REFERENCE_MASK: u64 = 0xFFFF_FFFF_FFFF
+
+/// One name of one file. A file with hard links has several.
+@derive(Copy)
+pub struct RawName {
+    record: u32
+    parent: u32
+    /// How many times the parent's record had been reused when this name was made.
+    parent_seq: u16
+    len: u16
+    /// Where the name starts in `Parsed.text`.
+    at: u32
+}
+
+/// What a base record says about its file.
+@derive(Copy)
+pub struct RawFile {
+    record: u32
+    attrs: u32
+    seq: u16
+    size: u64
+    /// Last change, in Windows file time (100 ns units since 1601).
+    mtime: u64
+}
+
+@derive(Copy)
+pub struct RawSize { record: u32, size: u64 }
+
+/// Everything read from a run of records.
+pub struct Parsed {
+    text: Vec<u8>
+    names: Vec<RawName>
+    files: Vec<RawFile>
+    /// Sizes that were found in extension records.
+    sizes: Vec<RawSize>
+    /// Records whose check bytes didn't match, so they were skipped.
+    damaged: u64
+}
+
+pub fn Parsed.new() -> Parsed { Parsed { text: [], names: [], files: [], sizes: [], damaged: 0 } }
+
+/// A run of clusters: `count` clusters starting at `start`. `sparse` runs have no disk space.
+@derive(Copy, Eq)
+pub struct Extent { start: u64, count: u64, sparse: bool }
+
+/// Puts back the two bytes that NTFS replaces at the end of every 512-byte sector. Returns false
+/// when they don't match the record's check value, which means the record was only half written.
+pub fn apply_fixups(mut rec: [u8]) -> bool {
+    if rec.len() < 48 { return false }
+    let at = std.bytes.load_u16_le(rec, 4).to_u64()
+    let count = std.bytes.load_u16_le(rec, 6).to_u64()
+    if count == 0 || (count - 1) * 512 != rec.len() || at + count * 2 > rec.len() { return false }
+    let check = std.bytes.load_u16_le(rec, at)
+    for i in 1..count {
+        let tail = i * 512 - 2
+        if std.bytes.load_u16_le(rec, tail) != check { return false }
+        rec[tail] = rec[at + i * 2]
+        rec[tail + 1] = rec[at + i * 2 + 1]
+    }
+    true
+}
+
+priv fn is_file_record(rec: [u8]) -> bool {
+    rec.len() >= 48 && rec[0] == 'F' && rec[1] == 'I' && rec[2] == 'L' && rec[3] == 'E'
+}
+
+/// Reads one record, already the right size, into `out`. `number` is its position in `$MFT`.
+/// Free records and records that aren't files add nothing.
+pub fn parse_record(mut rec: [u8], number: u32, mut out: Parsed) {
+    if !is_file_record(rec) { return }
+    if (std.bytes.load_u16_le(rec, 22) & RECORD_IN_USE) == 0 { return }
+    if !apply_fixups(mut rec) {
+        out.damaged += 1
+        return
+    }
+    read_attributes(rec, number, mut out)
+}
+
+priv fn read_attributes(rec: [u8], number: u32, mut out: Parsed) {
+    let flags = std.bytes.load_u16_le(rec, 22)
+    let base = std.bytes.load_u64_le(rec, 32) & REFERENCE_MASK
+    let owner: u32 = if base == 0 { number } else { base.to_u32() }
+    let file = RawFile {
+        record: number, attrs: 0, seq: std.bytes.load_u16_le(rec, 16), size: 0, mtime: 0
+    }
+    let used = std.bytes.load_u32_le(rec, 24).to_u64()
+    let end = if used < rec.len() { used } else { rec.len() }
+    let at = std.bytes.load_u16_le(rec, 20).to_u64()
+    while at + 24 <= end {
+        let kind = std.bytes.load_u32_le(rec, at)
+        if kind == 0xFFFF_FFFF { break }
+        let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+        if len < 24 || at + len > end { break }
+        let resident = rec[at + 8] == 0
+        if resident {
+            let value_len = std.bytes.load_u32_le(rec, at + 16).to_u64()
+            let value = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
+            if value + value_len <= at + len {
+                if kind == 0x10 && value_len >= 36 {
+                    file.mtime = std.bytes.load_u64_le(rec, value + 8)
+                    file.attrs = std.bytes.load_u32_le(rec, value + 32)
+                } else if kind == 0x30 && value_len >= 66 {
+                    read_name(rec, value, value_len, owner, mut out)
+                } else if kind == 0x80 && rec[at + 9] == 0 {
+                    set_size(mut file, base, owner, value_len, mut out)
+                }
+            }
+        } else if kind == 0x80 && rec[at + 9] == 0 && len >= 64 && std.bytes.load_u64_le(rec, at + 16) == 0 {
+            // Only the first piece of a split stream carries the file's real size.
+            set_size(mut file, base, owner, std.bytes.load_u64_le(rec, at + 48), mut out)
+        }
+        at += len
+    }
+    if base == 0 {
+        if (flags & RECORD_IS_DIRECTORY) != 0 { file.attrs = file.attrs | ATTR_DIRECTORY }
+        out.files.push(file)
+    }
+}
+
+priv fn set_size(mut file: RawFile, base: u64, owner: u32, size: u64, mut out: Parsed) {
+    if base == 0 { file.size = size } else { out.sizes.push(RawSize { record: owner, size }) }
+}
+
+priv fn read_name(rec: [u8], value: u64, value_len: u64, owner: u32, mut out: Parsed) {
+    let chars = rec[value + 64].to_u64()
+    if rec[value + 65] == NAME_DOS_ONLY { return }
+    if chars == 0 || 66 + chars * 2 > value_len { return }
+    let parent = std.bytes.load_u64_le(rec, value)
+    let at = out.text.len()
+    push_utf16(rec, value + 66, chars, mut out.text)
+    out.names.push(RawName {
+        record: owner
+        parent: (parent & REFERENCE_MASK).to_u32()
+        parent_seq: (parent >> 48).to_u16()
+        len: (out.text.len() - at).to_u16()
+        at: at.to_u32()
+    })
+}
+
+/// Appends `chars` UTF-16 units from `bytes` as WTF-8.
+pub fn push_utf16(bytes: [u8], from: u64, chars: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < chars {
+        let c = std.bytes.load_u16_le(bytes, from + i * 2).to_u32()
+        i += 1
+        if c < 0x80 {
+            out.push(c.to_u8())
+            continue
+        }
+        if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+            continue
+        }
+        if c >= 0xD800 && c < 0xDC00 && i < chars {
+            let low = std.bytes.load_u16_le(bytes, from + i * 2).to_u32()
+            if low >= 0xDC00 && low < 0xE000 {
+                i += 1
+                let wide = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                out.push((0xF0 | (wide >> 18)).to_u8())
+                out.push((0x80 | ((wide >> 12) & 0x3F)).to_u8())
+                out.push((0x80 | ((wide >> 6) & 0x3F)).to_u8())
+                out.push((0x80 | (wide & 0x3F)).to_u8())
+                continue
+            }
+        }
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// One attribute of a record that is stored elsewhere on disk.
+pub struct Stored {
+    /// Which cluster of the attribute the first extent holds. Not zero for later pieces.
+    first_cluster: u64
+    len: u64
+    extents: Vec<Extent>
+}
+
+const KIND_ATTRIBUTE_LIST: u32 = 0x20
+const KIND_DATA: u32 = 0x80
+
+/// Finds the unnamed attribute `kind`, as its position in `rec`. `rec` must have its fix-ups applied.
+priv fn find_attribute(rec: [u8], kind: u32) -> Option<u64> {
+    if !is_file_record(rec) { return .None }
+    let used = std.bytes.load_u32_le(rec, 24).to_u64()
+    let end = if used < rec.len() { used } else { rec.len() }
+    let at = std.bytes.load_u16_le(rec, 20).to_u64()
+    while at + 24 <= end {
+        let found = std.bytes.load_u32_le(rec, at)
+        if found == 0xFFFF_FFFF { return .None }
+        let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+        if len < 24 || at + len > end { return .None }
+        if found == kind && rec[at + 9] == 0 { return .Some(at) }
+        at += len
+    }
+    .None
+}
+
+priv fn stored_attribute(rec: [u8], kind: u32) -> Option<Stored> {
+    let .Some(at) = find_attribute(rec, kind) else { return .None }
+    let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+    if rec[at + 8] == 0 || len < 64 { return .None }
+    let runs = std.bytes.load_u16_le(rec, at + 32).to_u64()
+    if runs >= len { return .None }
+    .Some(Stored {
+        first_cluster: std.bytes.load_u64_le(rec, at + 16)
+        len: std.bytes.load_u64_le(rec, at + 48)
+        extents: decode_runs(rec[at + runs..at + len])
+    })
+}
+
+/// Where the data of `rec` lives on disk. Used on the records that describe `$MFT` itself.
+pub fn stored_data(rec: [u8]) -> Option<Stored> { stored_attribute(rec, KIND_DATA) }
+
+/// Where a large attribute list lives on disk, when it doesn't fit in its record.
+pub fn stored_attribute_list(rec: [u8]) -> Option<Stored> { stored_attribute(rec, KIND_ATTRIBUTE_LIST) }
+
+/// The attribute list kept inside `rec`, or nothing.
+pub fn resident_attribute_list(rec: [u8]) -> Vec<u8> {
+    let .Some(at) = find_attribute(rec, KIND_ATTRIBUTE_LIST) else { return [] }
+    if rec[at + 8] != 0 { return [] }
+    let from = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
+    let to = from + std.bytes.load_u32_le(rec, at + 16).to_u64()
+    if to > rec.len() { return [] }
+    rec[from..to].to_vec()
+}
+
+/// The extension records an attribute list names for the unnamed data, without repeats.
+pub fn listed_data_records(list: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at + 26 <= list.len() {
+        let len = std.bytes.load_u16_le(list, at + 4).to_u64()
+        if len < 26 || at + len > list.len() { break }
+        if std.bytes.load_u32_le(list, at) == KIND_DATA && list[at + 6] == 0 {
+            let record = (std.bytes.load_u64_le(list, at + 16) & REFERENCE_MASK).to_u32()
+            if !out.contains(record) { out.push(record) }
+        }
+        at += len
+    }
+    out
+}
+
+/// Decodes a mapping-pairs list: each run is a size byte, a length, and a signed step from the
+/// previous run's start.
+pub fn decode_runs(runs: [u8]) -> Vec<Extent> {
+    let out: Vec<Extent> = []
+    let at: u64 = 0
+    let lcn: i64 = 0
+    while at < runs.len() && runs[at] != 0 {
+        let len_size = (runs[at] & 0x0F).to_u64()
+        let step_size = (runs[at] >> 4).to_u64()
+        at += 1
+        if len_size == 0 || len_size > 8 || step_size > 8 || at + len_size + step_size > runs.len() { return [] }
+        let count: u64 = 0
+        for i in 0..len_size { count = count | (runs[at + i].to_u64() << (i * 8)) }
+        at += len_size
+        if step_size == 0 {
+            out.push(Extent { start: 0, count, sparse: true })
+            continue
+        }
+        let raw: u64 = 0
+        for i in 0..step_size { raw = raw | (runs[at + i].to_u64() << (i * 8)) }
+        at += step_size
+        let shift = 64 - step_size * 8
+        lcn = lcn.wrapping_add((raw << shift).to_i64() >> shift.to_i64())
+        if lcn < 0 { return [] }
+        out.push(Extent { start: lcn.to_u64(), count, sparse: false })
+    }
+    out
+}

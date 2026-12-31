@@ -1,0 +1,302 @@
+/// Changes since the snapshot: the log `fx-indexer.exe` appends to, and the overlay `fx.exe` keeps
+/// in memory on top of the mapped snapshot.
+///
+/// Each change states the whole truth about one file ("record 812 now has these names, this size"),
+/// so replaying a change twice, or replaying one the snapshot already has, does no harm.
+namespace index
+
+pub const LOG_MAGIC: u64 = 0x3147_4F4C_4E49_5846
+pub const LOG_HEADER: u64 = 24
+
+const OP_GONE: u8 = 0
+const OP_SET: u8 = 1
+const FRAME_HEAD: u64 = 8
+
+pub struct ChangeName { parent: u32, name: Vec<u8> }
+
+/// The current state of one file. No names means it is gone.
+pub struct Change {
+    record: u32
+    attrs: u32 = 0
+    size: u64 = 0
+    mtime: u64 = 0
+    names: Vec<ChangeName>
+}
+
+/// Changes to one drive, and the journal position that follows them.
+pub struct Batch { volume: u32, next_usn: u64, changes: Vec<Change> }
+
+pub struct Framed { batch: Batch, next: u64 }
+
+pub fn log_header(generation: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(LOG_HEADER)
+    b.push_u64_le(LOG_MAGIC)
+    b.push_u64_le(generation)
+    b.push_u64_le(0)
+    b
+}
+
+/// The snapshot a log belongs to, or nothing when it isn't a log.
+pub fn log_generation(data: [u8]) -> Option<u64> {
+    if data.len() < LOG_HEADER || std.bytes.load_u64_le(data, 0) != LOG_MAGIC { return .None }
+    .Some(std.bytes.load_u64_le(data, 8))
+}
+
+/// A batch as it goes in the log: its length, a checksum, then the changes.
+pub fn encode_batch(b: Batch) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(16 + b.changes.len() * 80)
+    body.push_u32_le(b.volume)
+    body.push_u64_le(b.next_usn)
+    body.push_u32_le(b.changes.len().to_u32())
+    for c in b.changes {
+        body.push_byte(if c.names.len() == 0 { OP_GONE } else { OP_SET })
+        body.push_u32_le(c.record)
+        if c.names.len() == 0 { continue }
+        body.push_u32_le(c.attrs)
+        body.push_u64_le(c.size)
+        body.push_u64_le(c.mtime)
+        body.push_u16_le(c.names.len().to_u16())
+        for n in c.names {
+            body.push_u32_le(n.parent)
+            body.push_u16_le(n.name.len().to_u16())
+            body.push_bytes(n.name)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEAD + body.len())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(body))
+    out.push_bytes(body)
+    out
+}
+
+/// Reads the batch at `at`. Nothing when it isn't all there yet: the writer may be halfway through.
+pub fn decode_batch(data: [u8], at: u64) -> Option<Framed> {
+    if at > data.len() || data.len() - at < FRAME_HEAD + 16 { return .None }
+    let len = std.bytes.load_u32_le(data, at).to_u64()
+    if len < 16 || len > data.len() - at - FRAME_HEAD { return .None }
+    let body = data[at + FRAME_HEAD..at + FRAME_HEAD + len]
+    if std.hash.crc32c(body) != std.bytes.load_u32_le(data, at + 4) { return .None }
+    let out = Batch {
+        volume: std.bytes.load_u32_le(body, 0), next_usn: std.bytes.load_u64_le(body, 4), changes: []
+    }
+    let count = std.bytes.load_u32_le(body, 12)
+    let p: u64 = 16
+    for _ in 0..count {
+        if p + 5 > len { return .None }
+        let op = body[p]
+        let c = Change { record: std.bytes.load_u32_le(body, p + 1), names: [] }
+        p += 5
+        if op == OP_SET {
+            if p + 22 > len { return .None }
+            c.attrs = std.bytes.load_u32_le(body, p)
+            c.size = std.bytes.load_u64_le(body, p + 4)
+            c.mtime = std.bytes.load_u64_le(body, p + 12)
+            let names = std.bytes.load_u16_le(body, p + 20)
+            p += 22
+            for _ in 0..names {
+                if p + 6 > len { return .None }
+                let name_len = std.bytes.load_u16_le(body, p + 4).to_u64()
+                if p + 6 + name_len > len { return .None }
+                c.names.push(ChangeName {
+                    parent: std.bytes.load_u32_le(body, p), name: body[p + 6..p + 6 + name_len].to_vec()
+                })
+                p += 6 + name_len
+            }
+        }
+        out.changes.push(move c)
+    }
+    .Some(Framed { batch: move out, next: at + FRAME_HEAD + len })
+}
+
+/// The state of one file. `p` holds what was read from that file's records and nothing else; when
+/// the file is gone it holds nothing.
+pub fn change_of(record: u32, p: Parsed) -> Change {
+    let c = Change { record, names: [] }
+    for f in p.files {
+        c.attrs = f.attrs
+        c.size = f.size
+        c.mtime = f.mtime
+    }
+    for s in p.sizes { c.size = s.size }
+    if (c.attrs & ATTR_DIRECTORY) != 0 { c.size = 0 }
+    for n in p.names {
+        let from = n.at.to_u64()
+        c.names.push(ChangeName { parent: n.parent, name: p.text.view_of()[from..from + n.len.to_u64()].to_vec() })
+    }
+    c
+}
+
+/// A name that isn't in the snapshot, or replaces one that is.
+pub struct Extra {
+    volume: u32
+    record: u32
+    parent: u32
+    attrs: u32
+    size: u64
+    mtime: u64
+    name: Vec<u8>
+    folded: Vec<u8>
+    alive: bool
+}
+
+/// Everything that changed since the snapshot was written.
+pub struct Overlay {
+    /// One bit per snapshot entry: set when it no longer holds.
+    dead: Vec<u64>
+    dead_count: u64
+    extras: Vec<Extra>
+    alive_extras: u64
+    /// Files the overlay speaks for, with their names' places in `extras`.
+    files: Map<u64, Vec<u32>>
+    /// Goes up with every batch, so callers can tell when results are out of date.
+    version: u64
+}
+
+pub fn Overlay.new(count: u64) -> Overlay {
+    Overlay {
+        dead: Vec.filled(count / 64 + 1, 0), dead_count: 0, extras: [], alive_extras: 0
+        files: Map.new(), version: 0
+    }
+}
+
+@inline(always)
+pub fn is_dead(dead: [u64], e: u64) -> bool { ((dead[e >> 6] >> (e & 63)) & 1) != 0 }
+
+priv fn file_key(volume: u32, record: u32) -> u64 { (volume.to_u64() << 32) | record.to_u64() }
+
+pub fn Overlay.apply(mut o: Overlay, ix: Index, b: Batch) {
+    for c in b.changes { o.apply_one(ix, b.volume, c) }
+    o.version += 1
+}
+
+priv fn Overlay.apply_one(mut o: Overlay, ix: Index, volume: u32, c: Change) {
+    for e in ix.entries_of(volume, c.record) {
+        let word = e.to_u64() >> 6
+        let bit: u64 = 1 << (e.to_u64() & 63)
+        if (o.dead[word] & bit) == 0 {
+            o.dead[word] = o.dead[word] | bit
+            o.dead_count += 1
+        }
+    }
+    let key = file_key(volume, c.record)
+    let old = o.files.lookup(key) ?? []
+    let now: Vec<u32> = []
+    for i in 0..c.names.len() {
+        let extra = Extra {
+            volume, record: c.record, parent: c.names[i].parent, attrs: c.attrs, size: c.size, mtime: c.mtime
+            name: c.names[i].name.clone(), folded: fold_name(c.names[i].name), alive: true
+        }
+        // Files that are written over and over reuse their place, so the overlay stays small.
+        if i < old.len() {
+            let at = old[i].to_u64()
+            if !o.extras[at].alive { o.alive_extras += 1 }
+            o.extras[at] = move extra
+            now.push(old[i])
+        } else {
+            now.push(o.extras.len().to_u32())
+            o.extras.push(move extra)
+            o.alive_extras += 1
+        }
+    }
+    for i in c.names.len()..old.len() {
+        let at = old[i].to_u64()
+        if o.extras[at].alive {
+            o.extras[at].alive = false
+            o.alive_extras -= 1
+        }
+    }
+    o.files.insert(key, move now)
+}
+
+// ---- looking things up in the snapshot and overlay together ----
+
+/// An item is a snapshot entry, or an extra numbered after the last entry.
+pub const NO_ITEM: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq)
+pub enum Up {
+    /// The root of a drive.
+    Root { volume: u32 }
+    Folder { item: u32 }
+    /// The folder isn't known, so the item has no path.
+    Lost
+}
+
+pub fn item_name(ix: Index, o: Overlay, item: u32) -> [u8] from { ix, o } {
+    if item < ix.count { ix.name(item.to_u64()) } else { o.extras[item.to_u64() - ix.count].name.view_of() }
+}
+
+pub fn item_attrs(ix: Index, o: Overlay, item: u32) -> u32 {
+    if item < ix.count { ix.attrs(item.to_u64()) } else { o.extras[item.to_u64() - ix.count].attrs }
+}
+
+pub fn item_size(ix: Index, o: Overlay, item: u32) -> u64 {
+    if item < ix.count { ix.size(item.to_u64()) } else { o.extras[item.to_u64() - ix.count].size }
+}
+
+pub fn item_mtime(ix: Index, o: Overlay, item: u32) -> u64 {
+    if item < ix.count { ix.mtime(item.to_u64()) } else { o.extras[item.to_u64() - ix.count].mtime }
+}
+
+pub fn item_is_folder(ix: Index, o: Overlay, item: u32) -> bool { (item_attrs(ix, o, item) & ATTR_DIRECTORY) != 0 }
+
+/// The first current name of a file, wherever it is recorded.
+priv fn item_of_file(ix: Index, o: Overlay, volume: u32, record: u32) -> Up {
+    if record == ROOT_RECORD { return .Root(volume) }
+    if o.files.get_view(file_key(volume, record)) is .Some(places) {
+        return if places.len() == 0 { .Lost } else { .Folder((ix.count + places[0].to_u64()).to_u32()) }
+    }
+    let entries = ix.entries_of(volume, record)
+    if entries.len() == 0 { .Lost } else { .Folder(entries[0]) }
+}
+
+/// The folder an item is in now, even when that folder was renamed or moved since the snapshot.
+pub fn item_parent(ix: Index, o: Overlay, item: u32) -> Up {
+    if item >= ix.count {
+        let volume = o.extras[item.to_u64() - ix.count].volume
+        return item_of_file(ix, o, volume, o.extras[item.to_u64() - ix.count].parent)
+    }
+    let up = ix.parent(item.to_u64())
+    if up == NO_ENTRY { return .Lost }
+    if up >= ROOT_PARENT { return .Root(up & ~ROOT_PARENT) }
+    if is_dead(o.dead, up.to_u64()) { return item_of_file(ix, o, ix.volume(up.to_u64()), ix.record(up.to_u64())) }
+    .Folder(up)
+}
+
+pub fn drive_letter(ix: Index, volume: u32) -> u8 {
+    if volume < ix.volumes.len() { ix.volumes[volume.to_u64()].letter } else { '?' }
+}
+
+/// The folder an item is in, such as `C:\Users\Asha`. Empty when the folder isn't known.
+pub fn item_folder_path(ix: Index, o: Overlay, item: u32) -> Vec<u8> {
+    let trail: Vec<u32> = []
+    let at = item_parent(ix, o, item)
+    let volume: u32 = 0
+    loop {
+        match at {
+            .Root(v) => { volume = v; break }
+            .Lost => return []
+            .Folder(f) => {
+                if trail.len() > 1024 { return [] }
+                trail.push(f)
+                at = item_parent(ix, o, f)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(120)
+    out.push_byte(drive_letter(ix, volume))
+    out.push_str(":\\")
+    for i in 0..trail.len() {
+        if i > 0 { out.push_byte('\\') }
+        out.push_bytes(item_name(ix, o, trail[trail.len() - 1 - i]))
+    }
+    out.into_vec()
+}
+
+pub fn item_path(ix: Index, o: Overlay, item: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.from_vec(item_folder_path(ix, o, item))
+    if out.len() == 0 { return [] }
+    if out.len() > 3 { out.push_byte('\\') }
+    out.push_bytes(item_name(ix, o, item))
+    out.into_vec()
+}

@@ -1,0 +1,80 @@
+/// `bench` builds an index of 30 lakh made-up names and times it. `bench FILE.fxi` times searches on
+/// a real index instead.
+namespace bench
+
+const FILES: u64 = 3_000_000
+const FOLDERS: u32 = 300_000
+const RUNS: u64 = 25
+
+priv fn next_random(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// One drive with names shaped like real ones: words, numbers and common endings.
+priv fn made_up_drive() -> index.VolumeScan {
+    let words: Vec<str> = ["Report", "invoice", "IMG", "backup", "System", "config", "node", "module", "Photo", "notes", "main", "Test", "library", "driver", "cache", "Index"]
+    let ends: Vec<str> = [".txt", ".DLL", ".jpg", ".rs", ".json", ".pdf", ".tmp", ".exe"]
+    let x: u64 = 88172645463325252
+    let parts: Vec<index.Parsed> = []
+    let record: u32 = 100
+    let made: u64 = 0
+    while made < FILES {
+        let p = index.Parsed.new()
+        for _ in 0..FILES / 32 {
+            let folder = made < FOLDERS
+            let parent: u32 = if record < 200 { index.ROOT_RECORD } else { 100 + (next_random(mut x) % (if record - 100 < FOLDERS { record - 100 } else { FOLDERS }).to_u64()).to_u32() }
+            let at = p.text.len()
+            p.text.push_str(words[next_random(mut x) % 16])
+            p.text.push_byte('_')
+            p.text.push_u64(next_random(mut x) % 1_000_000)
+            p.text.push_str(words[next_random(mut x) % 16])
+            if !folder { p.text.push_str(ends[next_random(mut x) % 8]) }
+            p.names.push(index.RawName { record, parent, parent_seq: 1, len: (p.text.len() - at).to_u16(), at: at.to_u32() })
+            p.files.push(index.RawFile { record, attrs: if folder { index.ATTR_DIRECTORY } else { 0x20 }, seq: 1, size: made, mtime: made })
+            record += 1
+            made += 1
+        }
+        parts.push(move p)
+    }
+    index.VolumeScan { letter: 'C', serial: 1, journal: 1, next_usn: 1, parts: move parts }
+}
+
+priv fn time_queries(ix: index.Index, queries: Vec<str>) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = index.Overlay.new(ix.count)
+    std.sys.Stdio.write_out("${ix.count} names, ${ix.names.len() / 1024 / 1024} MB of text, ${std.tasks.Tasks.width()} threads\n")?
+    for text in queries {
+        let q = index.Query.parse(text)
+        let times: Vec<u64> = []
+        let hits: u64 = 0
+        for _ in 0..RUNS {
+            let t = std.perf.now_ns()
+            hits = index.search(ix, o, q, .None).len()
+            times.push(std.perf.now_ns() - t)
+        }
+        times.sort_u64()
+        std.sys.Stdio.write_out("  $text: $hits hits, middle ${times[RUNS / 2] / 1000} us, slowest ${times[RUNS - 1] / 1000} us\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, index.BadSnapshot } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let queries: Vec<str> = ["e", "in", "inv", "photo_12", "report_99999cache", ".dll", "*.pdf", "config 77 json", "nothing-like-this"]
+        if args.len() > 0 {
+            let data = std.sys.Fs.read(args[0])?
+            time_queries(index.Index.open(data)?, queries)?
+            return
+        }
+        let drive = made_up_drive()
+        let t = std.perf.now_ns()
+        let chunks = index.build_snapshot([move drive], 1, 1)
+        let took = std.perf.now_ns() - t
+        let data: Vec<u8> = []
+        for c in chunks { data.push_bytes(c) }
+        std.sys.Stdio.write_out("built in ${took / 1_000_000} ms, ${data.len() / 1024 / 1024} MB\n")?
+        time_queries(index.Index.open(data)?, queries)?
+    }
+}

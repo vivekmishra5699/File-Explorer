@@ -1,0 +1,321 @@
+namespace index
+
+/// A made-up drive, filled in file by file.
+pub struct Disk { part: Parsed, next: u32 }
+
+pub fn Disk.new() -> Disk {
+    let d = Disk { part: Parsed.new(), next: 100 }
+    d.part.files.push(RawFile { record: ROOT_RECORD, attrs: ATTR_DIRECTORY, seq: 5, size: 0, mtime: 0 })
+    d
+}
+
+pub fn Disk.link(mut d: Disk, record: u32, parent: u32, name: [u8]) {
+    let at = d.part.text.len()
+    for b in name { d.part.text.push(b) }
+    let seq: u16 = if parent == ROOT_RECORD { 5 } else { 1 }
+    d.part.names.push(RawName { record, parent, parent_seq: seq, len: name.len().to_u16(), at: at.to_u32() })
+}
+
+pub fn Disk.add(mut d: Disk, parent: u32, name: str, folder: bool) -> u32 {
+    let record = d.next
+    d.next += 1
+    let attrs: u32 = if folder { ATTR_DIRECTORY } else { 0x20 }
+    d.part.files.push(RawFile { record, attrs, seq: 1, size: record.to_u64() * 10, mtime: record.to_u64() * 1000 })
+    d.link(record, parent, std.bytes.of_str(name))
+    record
+}
+
+pub fn Disk.scan(d: Disk, letter: u8) -> VolumeScan {
+    VolumeScan { letter, serial: 77, journal: 88, next_usn: 99, parts: [d.part.clone()] }
+}
+
+pub fn snapshot_of(vols: Vec<VolumeScan>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    for chunk in build_snapshot(vols, 3, 1234) { out.push_bytes(chunk) }
+    out
+}
+
+pub fn found(ix: Index, o: Overlay, q: str, scope: Option<Scope>) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for item in search(ix, o, Query.parse(q), scope) { out.push(std.text.from_utf8_lossy(item_path(ix, o, item))) }
+    out
+}
+
+priv fn path_item(ix: Index, o: Overlay, path: str) -> Up { find_path(ix, o, std.bytes.of_str(path)) }
+
+test "a snapshot keeps every name with its path, size and date" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let users = c.add(5, "Users", true)
+        let asha = c.add(users, "Asha", true)
+        let photo = c.add(asha, "Photo.JPG", false)
+        c.add(5, "readme.txt", false)
+        let d = Disk.new()
+        let games = d.add(5, "Games", true)
+        d.add(games, "photo album", true)
+        let data = snapshot_of([c.scan('C'), d.scan('D')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        assert ix.count == 6 && ix.generation == 3 && ix.built_at == 1234
+        assert ix.volumes.len() == 2 && ix.volumes[1].letter == 'D' && ix.volumes[0].next_usn == 99
+        assert found(ix, o, "photo", .None) == [r"D:\Games\photo album", r"C:\Users\Asha\Photo.JPG"]
+        let item = ix.entries_of(0, photo)[0]
+        assert ix.size(item.to_u64()) == photo.to_u64() * 10
+        assert ix.mtime(item.to_u64()) == photo.to_u64() * 1000
+        assert path_item(ix, o, r"c:\users\ASHA\photo.jpg") == .Folder(item)
+        assert path_item(ix, o, r"C:\") == .Root(0)
+        assert path_item(ix, o, r"C:\Users\Nobody") is .Lost
+    }
+}
+
+test "hard links are separate results of one file" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let a = c.add(5, "a", true)
+        let b = c.add(5, "b", true)
+        let lib = c.add(a, "lib.dll", false)
+        c.link(lib, b, b"copy.dll")
+        c.link(lib, b, b"zz.dll")
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        assert ix.entries_of(0, lib).len() == 3
+        assert found(ix, o, ".dll", .None) == [r"C:\b\copy.dll", r"C:\a\lib.dll", r"C:\b\zz.dll"]
+    }
+}
+
+test "files whose folder is gone or reused are left out" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        c.add(4000, "orphan.txt", false)
+        let folder = c.add(5, "Kept", true)
+        c.add(folder, "kept.txt", false)
+        // The folder's record was reused since this name was written.
+        c.part.files.push(RawFile { record: 900, attrs: 0, seq: 1, size: 0, mtime: 0 })
+        c.part.text.push('x')
+        c.part.names.push(RawName { record: 900, parent: folder, parent_seq: 9, len: 1, at: (c.part.text.len() - 1).to_u32() })
+        // Two folders that claim to hold each other.
+        let loop_a = c.add(901, "loop a", true)
+        c.part.files.push(RawFile { record: 901, attrs: ATTR_DIRECTORY, seq: 1, size: 0, mtime: 0 })
+        c.link(901, loop_a, b"loop b")
+        // NTFS's own files.
+        c.part.files.push(RawFile { record: 0, attrs: 6, seq: 1, size: 0, mtime: 0 })
+        c.link(0, 5, b"$MFT")
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        assert ix.count == 2
+    }
+}
+
+test "words, quotes, patterns and case work together" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        for n in ["Tax Return 2024.pdf", "tax notes.txt", "return ticket.pdf", "My tax return.docx", "TAXI.pdf", "\u{c9}COLE.pdf", "\u{e9}cole.txt"] {
+            c.add(5, n, false)
+        }
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        assert found(ix, o, "tax", .None) == [r"C:\tax notes.txt", r"C:\Tax Return 2024.pdf", r"C:\TAXI.pdf", r"C:\My tax return.docx"]
+        assert found(ix, o, "return tax", .None) == [r"C:\My tax return.docx", r"C:\Tax Return 2024.pdf"]
+        assert found(ix, o, "\"tax return\"", .None) == [r"C:\Tax Return 2024.pdf", r"C:\My tax return.docx"]
+        assert found(ix, o, "*.pdf", .None).len() == 4
+        assert found(ix, o, "*.pdf tax", .None).len() == 2
+        assert found(ix, o, "t*n", .None).len() == 0
+        assert found(ix, o, "\u{e9}cole", .None).len() == 2
+        assert found(ix, o, "\u{c9}COLE", .None).len() == 2
+        assert found(ix, o, "", .None).len() == 0
+        assert found(ix, o, "*", .None).len() == 7
+    }
+}
+
+test "changes show up in searches and paths" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let work = c.add(5, "Work", true)
+        let plan = c.add(work, "plan.txt", false)
+        let old = c.add(work, "old plan.txt", false)
+        c.add(work, "budget.txt", false)
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+
+        let deleted = Change { record: old, names: [] }
+        let renamed = Change { record: plan, attrs: 0x20, size: 5, mtime: 6, names: [ChangeName { parent: work, name: b"Big Plan.txt" }] }
+        let created = Change { record: 5000, attrs: 0x20, size: 7, mtime: 8, names: [ChangeName { parent: work, name: b"plan b.txt" }] }
+        o.apply(ix, Batch { volume: 0, next_usn: 1, changes: [move deleted, move renamed, move created] })
+        assert found(ix, o, "plan", .None) == [r"C:\Work\plan b.txt", r"C:\Work\Big Plan.txt"]
+
+        // Renaming the folder moves everything in it, whether indexed before or after.
+        let moved = Change { record: work, attrs: ATTR_DIRECTORY, names: [ChangeName { parent: 5, name: b"Office" }] }
+        o.apply(ix, Batch { volume: 0, next_usn: 2, changes: [move moved] })
+        assert found(ix, o, "plan", .None) == [r"C:\Office\plan b.txt", r"C:\Office\Big Plan.txt"]
+        assert found(ix, o, "budget", .None) == [r"C:\Office\budget.txt"]
+        assert found(ix, o, "work", .None).len() == 0
+        let inside = Scope.of(ix, o, path_item(ix, o, r"C:\Office"))
+        assert found(ix, o, "txt", .Some(move inside)).len() == 3
+
+        // Writing one file again and again doesn't grow the overlay.
+        let before = o.extras.len()
+        for i in 0..50u64 {
+            let write = Change { record: 5000, attrs: 0x20, size: i, names: [ChangeName { parent: work, name: b"plan b.txt" }] }
+            o.apply(ix, Batch { volume: 0, next_usn: 3, changes: [move write] })
+        }
+        assert o.extras.len() == before
+        o.apply(ix, Batch { volume: 0, next_usn: 4, changes: [Change { record: 5000, names: [] }] })
+        assert found(ix, o, "\"plan b\"", .None).len() == 0
+    }
+}
+
+test "a search can stay inside one folder or drive" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let a = c.add(5, "a", true)
+        let deep = c.add(a, "deep", true)
+        c.add(deep, "one.txt", false)
+        c.add(5, "two.txt", false)
+        let d = Disk.new()
+        d.add(5, "three.txt", false)
+        let data = snapshot_of([c.scan('C'), d.scan('D')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        assert found(ix, o, "txt", .Some(Scope.of(ix, o, path_item(ix, o, r"C:\a")))) == [r"C:\a\deep\one.txt"]
+        assert found(ix, o, "txt", .Some(Scope.of(ix, o, path_item(ix, o, r"C:\")))).len() == 2
+        assert found(ix, o, "txt", .Some(Scope.of(ix, o, path_item(ix, o, r"D:\")))) == [r"D:\three.txt"]
+        assert found(ix, o, "txt", .None).len() == 3
+    }
+}
+
+test "the log survives a round trip and ignores a half-written end" {
+    let b = Batch { volume: 1, next_usn: 555, changes: [
+        Change { record: 9, names: [] }
+        Change { record: 10, attrs: 0x20, size: 1 << 40, mtime: 77, names: [
+            ChangeName { parent: 5, name: b"one" }
+            ChangeName { parent: 6, name: b"two" }
+        ] }
+    ] }
+    let log: Vec<u8> = log_header(42).into_vec()
+    let frame = encode_batch(b)
+    log.push_bytes(frame)
+    log.push_bytes(frame)
+    assert log_generation(log) == .Some(42)
+    let .Some(first) = decode_batch(log, LOG_HEADER) else { assert false; return }
+    assert first.batch.volume == 1 && first.batch.next_usn == 555 && first.batch.changes.len() == 2
+    assert first.batch.changes[0].names.len() == 0
+    assert first.batch.changes[1].size == 1 << 40 && first.batch.changes[1].mtime == 77
+    assert first.batch.changes[1].names[1].name == b"two" && first.batch.changes[1].names[1].parent == 6
+    let whole = log.len()
+    log[whole - 1] = log[whole - 1] ^ 1
+    assert decode_batch(log, first.next) is .None
+    log.truncate(whole - 5)
+    assert decode_batch(log, first.next) is .None
+    assert decode_batch(log, log.len()) is .None
+}
+
+test "damaged index files are refused" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        c.add(5, "a.txt", false)
+        let good = snapshot_of([c.scan('C')])
+        assert (try Index.open(good)).is_ok()
+        let short = good.slice(0, good.len() - 64)
+        assert (try Index.open(short)).is_err()
+        let bad = good.clone()
+        bad[0] = 0
+        assert (try Index.open(bad)).is_err()
+        let wild = good.clone()
+        std.bytes.store_u64_le_slice(mut wild, 64, 1 << 60)
+        assert (try Index.open(wild)).is_err()
+        let empty: Vec<u8> = []
+        assert (try Index.open(empty)).is_err()
+        let none = Disk.new()
+        let blank = snapshot_of([none.scan('C')])
+        assert (try Index.open(blank)).is_ok()
+    }
+}
+
+/// Every matching name, found the plain way and put in rank order.
+priv fn slow_search(ix: Index, o: Overlay, q: Query) -> Vec<u32> {
+    let front: Vec<u32> = []
+    let back: Vec<u32> = []
+    for i in 0..ix.count + o.extras.len() {
+        let item = i.to_u32()
+        if i < ix.count && is_dead(o.dead, i) { continue }
+        if i >= ix.count && !o.extras[i - ix.count].alive { continue }
+        let name = item_name(ix, o, item)
+        if !q.fits(name) { continue }
+        if starts_with_folded(name, q.whole) { front.push(item) } else { back.push(item) }
+    }
+    front.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }
+    back.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }
+    front.append_copy(back)
+    front
+}
+
+priv fn next_random(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+test "the fast search agrees with a plain one on random names" {
+    provide { std.tasks.PoolTasks } {
+        let letters: Vec<u8> = b"aAbBcC.x1_ "
+        let x: u64 = 0x2545F4914F6CDD1D
+        let c = Disk.new()
+        let folder = c.add(5, "f", true)
+        for _ in 0..70_000u64 {
+            let name: Vec<u8> = []
+            for _ in 0..1 + next_random(mut x) % 14 { name.push(letters[next_random(mut x) % letters.len()]) }
+            let record = c.next
+            c.next += 1
+            c.part.files.push(RawFile { record, attrs: 0x20, seq: 1, size: 0, mtime: 0 })
+            c.link(record, folder, name)
+        }
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        assert ix.count == 70_001
+        for e in 1..ix.count { if cmp_folded(ix.name(e - 1), ix.name(e)) == .Greater { assert false } }
+        let o = Overlay.new(ix.count)
+        for round in 0..2u64 {
+            if round == 1 {
+                let changes: Vec<Change> = []
+                for i in 0..900u64 {
+                    let record = (100 + next_random(mut x) % 80_000).to_u32()
+                    if i % 3 == 0 { changes.push(Change { record, names: [] }); continue }
+                    let name: Vec<u8> = []
+                    for _ in 0..1 + next_random(mut x) % 9 { name.push(letters[next_random(mut x) % letters.len()]) }
+                    changes.push(Change { record, names: [ChangeName { parent: folder, name: move name }] })
+                }
+                o.apply(ix, Batch { volume: 0, next_usn: 0, changes: move changes })
+            }
+            for text in ["a", "ab", "abc", "a.b", "x1", "bc a", "a*c", "?b*", "\"a b\"", "aaaa", ".x1_", "cab_", "zz"] {
+                let q = Query.parse(text)
+                let fast = search(ix, o, q, .None)
+                let slow = slow_search(ix, o, q)
+                assert fast.len() == slow.len()
+                for i in 0..fast.len() {
+                    if cmp_folded(item_name(ix, o, fast[i]), item_name(ix, o, slow[i])) != .Equal { assert false }
+                }
+            }
+            // Typing one more letter gives the same answer as starting over.
+            for step in [("a", "ab"), ("ab", "abc"), ("a b", "ab b"), ("x", "x1_")] {
+                let old = Query.parse(step.0)
+                let q = Query.parse(step.1)
+                assert q.narrows(old)
+                assert search_within(ix, o, q, .None, search(ix, o, old, .None)) == search(ix, o, q, .None)
+            }
+        }
+    }
+}
+
+test "only a stricter query narrows" {
+    let q = Query.parse("report 2024")
+    assert q.narrows(Query.parse("rep"))
+    assert q.narrows(Query.parse("2024 report"))
+    assert !q.narrows(Query.parse("reports"))
+    assert !q.narrows(Query.parse("rep*"))
+    assert !q.narrows(Query.parse(""))
+    assert !Query.parse("re?ort").narrows(Query.parse("report"))
+}

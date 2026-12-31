@@ -1,0 +1,7 @@
+/// `bench`: times index building and searching, on made-up names or on a real index file.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "index", caps: [.Scheduler] }]
+}

@@ -1,0 +1,134 @@
+/// File names as bytes: upper and lower case, ordering, and matching.
+///
+/// Names are WTF-8: UTF-8 that can also hold the unpaired surrogates NTFS allows.
+namespace index
+
+/// Lower-cases an ASCII letter and leaves every other byte alone.
+@inline(always)
+pub fn fold_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// A lower-case copy of `name`, using full Unicode rules when it holds more than ASCII.
+pub fn fold_name(name: [u8]) -> Vec<u8> {
+    if std.bytes.find_non_ascii(name, 0, name.len()) == name.len() { return fold_ascii(name) }
+    match try std.text.from_utf8_slice(name) {
+        .Ok(s) => std.bytes.of_str(std.text.lower(s))
+        .Err(_) => fold_ascii(name)
+    }
+}
+
+pub fn fold_ascii(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    for b in name { out.push(fold_byte(b)) }
+    out
+}
+
+/// Orders two names by their bytes, ignoring ASCII case. This is the order the index is stored in.
+pub fn cmp_folded(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = fold_byte(a[i])
+        let y = fold_byte(b[i])
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater }
+}
+
+/// The first eight bytes of a folded name as one number, so most comparisons never touch the name.
+pub fn sort_key(name: [u8]) -> u64 {
+    let key: u64 = 0
+    for i in 0..8 {
+        let b: u8 = if i < name.len() { fold_byte(name[i]) } else { 0 }
+        key = (key << 8) | b.to_u64()
+    }
+    key
+}
+
+/// `name` starts with `folded`, which is already lower case.
+pub fn starts_with_folded(name: [u8], folded: [u8]) -> bool {
+    if name.len() < folded.len() { return false }
+    for i in 0..folded.len() {
+        if fold_byte(name[i]) != folded[i] { return false }
+    }
+    true
+}
+
+/// `name` contains `folded`, which is already lower case.
+pub fn contains_folded(name: [u8], folded: [u8]) -> bool {
+    if folded.len() == 0 { return true }
+    if name.len() < folded.len() { return false }
+    let first = folded[0]
+    for at in 0..name.len() - folded.len() + 1 {
+        if fold_byte(name[at]) == first && starts_with_folded(name[at..], folded) { return true }
+    }
+    false
+}
+
+/// Matches a whole name against a lower-case pattern where `*` is any text and `?` any one character.
+pub fn glob_matches(pattern: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = .Some(p)
+            retry = n
+            p += 1
+        } else if p < pattern.len() && pattern[p] == '?' {
+            p += 1
+            n = next_char(name, n)
+        } else if p < pattern.len() && pattern[p] == fold_byte(name[n]) {
+            p += 1
+            n += 1
+        } else if star is .Some(at) {
+            p = at + 1
+            retry += 1
+            n = retry
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// The start of the character after the one at `at`.
+priv fn next_char(name: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < name.len() && (name[i] & 0xC0) == 0x80 { i += 1 }
+    i
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Orders names the way people expect in a folder: `photo 2` comes before `photo 10`.
+pub fn cmp_natural(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a[i]) && is_digit(b[j]) {
+            let a_end = i
+            while a_end < a.len() && is_digit(a[a_end]) { a_end += 1 }
+            let b_end = j
+            while b_end < b.len() && is_digit(b[b_end]) { b_end += 1 }
+            while i < a_end && a[i] == '0' { i += 1 }
+            while j < b_end && b[j] == '0' { j += 1 }
+            if a_end - i != b_end - j { return if a_end - i < b_end - j { .Less } else { .Greater } }
+            while i < a_end {
+                if a[i] != b[j] { return if a[i] < b[j] { .Less } else { .Greater } }
+                i += 1
+                j += 1
+            }
+            continue
+        }
+        let x = fold_byte(a[i])
+        let y = fold_byte(b[j])
+        if x != y { return if x < y { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    let left = a.len() - i
+    let right = b.len() - j
+    if left != right { return if left < right { .Less } else { .Greater } }
+    cmp_folded(a, b)
+}
