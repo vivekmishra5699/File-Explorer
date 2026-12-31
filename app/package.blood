@@ -18,8 +18,8 @@ Package {
             "SetWindowLongPtrW", "GetWindowLongPtrW", "SetFocus", "GetFocus", "SetCapture", "ReleaseCapture",
             "GetKeyState", "IsIconic", "GetDpiForWindow", "SetProcessDpiAwarenessContext", "SystemParametersInfoForDpi",
             "SetWindowTextW", "GetWindowTextW", "GetWindowTextLengthW", "MessageBoxW", "MessageBeep",
-            "GdiFlush", "GetClipBox", "SetBkColor", "OpenThemeData", "DrawThemeBackground", "SetTextColor", "SetBkMode", "GetSysColor", "GetTextExtentExPointW",
-            "ExtTextOutW", "DrawFocusRect", "GetProcAddress", "GetParent", "GetSystemMetrics", "GetCurrentProcess", "GetProcessTimes", "GetSystemTimeAsFileTime", "GetCurrentThread", "SetThreadPriority", "CreatePopupMenu", "DestroyMenu", "InsertMenuW",
+            "GdiFlush", "GetClipBox", "SetBkColor", "SetTextColor", "SetBkMode", "GetSysColor", "GetTextExtentExPointW",
+            "ExtTextOutW", "GetProcAddress", "GetParent", "GetSystemMetrics", "GetCurrentProcess", "GetProcessTimes", "GetSystemTimeAsFileTime", "GetCurrentThread", "SetThreadPriority", "CreatePopupMenu", "DestroyMenu", "InsertMenuW",
             "TrackPopupMenuEx", "OpenClipboard", "CloseClipboard", "EmptyClipboard", "SetClipboardData",
             "GetClipboardData", "IsClipboardFormatAvailable", "RegisterClipboardFormatW", "GetClipboardSequenceNumber",
             "GlobalAlloc", "GlobalLock", "GlobalUnlock", "DragQueryFileW", "CreateFontIndirectW", "DeleteObject", "SetWindowTheme", "CreateActCtxW", "ActivateActCtx", "LoadLibraryW",
@@ -27,14 +27,20 @@ Package {
             "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory", "lstrlenW", "FindFirstFileExW",
             "FindFirstChangeNotificationW", "GetFileAttributesW", "GetDiskFreeSpaceExW", "ExpandEnvironmentStringsW",
             "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "GetDateFormatEx", "GetTimeFormatEx",
-            "GetNumberFormatEx", "StrFormatKBSizeW", "StrFormatByteSizeW", "FormatMessageW", "RegGetValueW",
+            "GetNumberFormatEx", "StrFormatKBSizeW", "StrFormatByteSizeW", "FormatMessageW", "RegGetValueW", "RegSetKeyValueW",
             "CoInitializeEx", "CoUninitialize", "OleInitialize", "CoTaskMemFree", "CoCreateInstance", "SHGetFileInfoW",
             "SHGetKnownFolderPath", "SHCreateItemFromParsingName", "SHCreateShellItemArrayFromIDLists", "SHBindToObject",
             "fx_sink_query", "fx_sink_count", "fx_sink_ignore", "fx_sink_renamed", "fx_sink_moved", "fx_sink_copied",
-            "fx_sink_deleted", "fx_sink_made", "SHGetIconOverlayIndexW", "SHParseDisplayName", "ShellExecuteExW", "fx_window", "@indirect",
+            "fx_sink_deleted", "fx_sink_made", "SHGetIconOverlayIndexW", "SHParseDisplayName", "ShellExecuteExW", "fx_window", "fx_head",
+            "CallWindowProcW", "TrackMouseEvent", "IsZoomed", "GetSystemMetricsForDpi", "SystemParametersInfoW",
+            "GetAncestor", "WindowFromPoint", "BeginPaint", "EndPaint", "GetDC", "ReleaseDC", "CreateCompatibleDC",
+            "CreateCompatibleBitmap", "SelectObject", "DeleteDC", "BitBlt", "CreateSolidBrush", "DwmSetWindowAttribute",
+            "GdiplusStartup", "GdipCreateFromHDC", "GdipDeleteGraphics", "GdipSetSmoothingMode", "GdipSetPixelOffsetMode",
+            "GdipCreatePath", "GdipAddPathArcI", "GdipClosePathFigure", "GdipDeletePath", "GdipCreateSolidFill",
+            "GdipDeleteBrush", "GdipFillPath", "@indirect",
         ]
         windows: Link {
-            libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32"]
+            libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32", "dwmapi", "gdiplus"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

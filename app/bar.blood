@@ -1,0 +1,478 @@
+/// The top of the window: tabs, buttons, the path and the file commands. The window draws all of it
+/// itself. What it shows is in `Bar`, which the main loop fills in; the callback only draws it and
+/// finds out what the mouse is on.
+namespace app
+
+/// Something in the bar the mouse can be on.
+@derive(Copy)
+pub struct Spot { id: i64, r: Rect }
+
+pub struct TabFace { title: str, icon: i32 }
+
+pub struct Bar {
+    tabs: Vec<TabFace> = []
+    now: u64 = 0
+    /// The folders of the path, outermost first.
+    crumbs: Vec<str> = []
+    /// How many of them don't fit and are left out.
+    skipped: u64 = 0
+    back: bool = false
+    forward: bool = false
+    up: bool = false
+    /// How many rows are selected; 2 stands for more.
+    picked: u64 = 0
+    /// The list shows a folder new things can go into.
+    home: bool = false
+    paste: bool = false
+    scope: i64 = 0
+    /// The search box has text.
+    query: bool = false
+    /// The path is being typed.
+    editing: bool = false
+    active: bool = true
+    spots: Vec<Spot> = []
+    hot: i64 = 0
+    down: i64 = 0
+}
+
+pub const SPOT_BACK: i64 = 1
+pub const SPOT_FORWARD: i64 = 2
+pub const SPOT_UP: i64 = 3
+pub const SPOT_REFRESH: i64 = 4
+pub const SPOT_PATH: i64 = 5
+pub const SPOT_CLEAR: i64 = 6
+pub const SPOT_SEARCH: i64 = 7
+pub const SPOT_NEW_TAB: i64 = 8
+pub const SPOT_NEW_FOLDER: i64 = 20
+pub const SPOT_CUT: i64 = 21
+pub const SPOT_COPY: i64 = 22
+pub const SPOT_PASTE: i64 = 23
+pub const SPOT_RENAME: i64 = 24
+pub const SPOT_DELETE: i64 = 25
+pub const SPOT_MORE: i64 = 26
+pub const SPOT_SMALLEST: i64 = 40
+pub const SPOT_LARGEST: i64 = 41
+pub const SPOT_CLOSE: i64 = 42
+/// Followed by the number of the scope, tab or folder.
+pub const SPOT_SCOPE: i64 = 50
+pub const SPOT_TAB: i64 = 1000
+pub const SPOT_TAB_CLOSE: i64 = 2000
+pub const SPOT_CRUMB: i64 = 3000
+
+pub const SCOPE_NAMES: [str; 3] = ["All drives", "This folder", "Inside files"]
+
+/// Heights of the rows at the top, and of the line at the bottom.
+const STRIP: i32 = 40
+const PATH_ROW: i32 = 46
+const COMMAND_ROW: i32 = 42
+const FOOT: i32 = 26
+const FIELD: i32 = 32
+
+pub fn Frame.bar_height(f: Frame) -> i32 { f.px(STRIP + PATH_ROW + COMMAND_ROW) }
+
+pub fn Frame.foot_height(f: Frame) -> i32 { f.px(FOOT) }
+
+priv fn box(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { left: x, top: y, right: x + w, bottom: y + h } }
+
+pub fn Rect.holds(r: Rect, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+
+/// The boxes for the path and the search in a window `w` wide.
+pub fn Frame.fields(f: Frame, w: i32) -> (Rect, Rect) {
+    let y = f.px(STRIP + (PATH_ROW - FIELD) / 2)
+    let left = f.px(8 + 4 * 34 + 6)
+    let search_w = w * 3 / 10
+    if search_w < f.px(170) { search_w = f.px(170) }
+    if search_w > f.px(400) { search_w = f.px(400) }
+    let search = box(w - f.px(10) - search_w, y, search_w, f.px(FIELD))
+    let path = Rect { left, top: y, right: search.left - f.px(8), bottom: y + f.px(FIELD) }
+    (path, search)
+}
+
+/// Works out where everything in the bar goes. Call it when the window or what the bar shows changes.
+pub fn Frame.plan_bar(f: Frame) needs { Ui, Paint } {
+    let r = Rect {}
+    let _ = Ui.client_rect(f.top, mut r)
+    if r.right <= 0 { return }
+    let dc = Paint.window_dc(f.top)
+    let old = Paint.choose(dc, f.font)
+    let _ = std.hot.try_with_box_mut<Bar, ()>(f.bar) { mut b => f.place_spots(dc, r.right, mut b) }
+    let _ = Paint.choose(dc, old)
+    let _ = Paint.release_dc(f.top, dc)
+}
+
+priv fn Frame.place_spots(f: Frame, dc: u64, w: i32, mut b: Bar) needs { Paint } {
+    let out: Vec<Spot> = []
+    let cap = f.px(46)
+    for i in 0..3i64 { out.push(Spot { id: SPOT_SMALLEST + i, r: box(w - cap * (3 - i.to_i32()), 0, cap, f.px(32)) }) }
+
+    let n = b.tabs.len().to_i32()
+    let x = f.px(8)
+    if n > 0 {
+        let room = w - cap * 3 - f.px(8 + 36 + 48)
+        let wide = room / n
+        if wide > f.px(210) { wide = f.px(210) }
+        if wide < f.px(56) { wide = f.px(56) }
+        for i in 0..b.tabs.len() {
+            let r = box(x, f.px(7), wide - f.px(2), f.px(STRIP - 7))
+            out.push(Spot { id: SPOT_TAB + i.to_i64(), r })
+            // A narrow tab keeps its cross only while it is in front.
+            if wide > f.px(90) || i == b.now { out.push(Spot { id: SPOT_TAB_CLOSE + i.to_i64(), r: box(r.right - f.px(28), r.top + f.px(6), f.px(22), f.px(22)) }) }
+            x += wide
+        }
+        out.push(Spot { id: SPOT_NEW_TAB, r: box(x + f.px(2), f.px(9), f.px(28), f.px(26)) })
+    }
+
+    let y = f.px(STRIP + (PATH_ROW - FIELD) / 2)
+    for i in 0..4i64 { out.push(Spot { id: SPOT_BACK + i, r: box(f.px(8) + f.px(34) * i.to_i32(), y, f.px(32), f.px(FIELD)) }) }
+    let (path, search) = f.fields(w)
+    out.push(Spot { id: SPOT_PATH, r: path })
+    if !b.editing { f.place_crumbs(dc, path, mut b, mut out) }
+    out.push(Spot { id: SPOT_SEARCH, r: search })
+    if b.query { out.push(Spot { id: SPOT_CLEAR, r: box(search.right - f.px(29), y + f.px(3), f.px(26), f.px(FIELD - 6)) }) }
+
+    y = f.px(STRIP + PATH_ROW + 3)
+    let high = f.px(COMMAND_ROW - 11)
+    x = f.px(8)
+    let label = text_width(dc, b"New folder") + f.px(44)
+    out.push(Spot { id: SPOT_NEW_FOLDER, r: box(x, y, label, high) })
+    x += label + f.px(11)
+    for id in [SPOT_CUT, SPOT_COPY, SPOT_PASTE, SPOT_RENAME, SPOT_DELETE, SPOT_MORE] {
+        if id == SPOT_MORE { x += f.px(11) }
+        out.push(Spot { id, r: box(x, y, f.px(34), high) })
+        x += f.px(36)
+    }
+    let widths: Vec<i32> = []
+    let all: i32 = 0
+    for s in SCOPE_NAMES {
+        let one = text_width(dc, std.bytes.of_str(s)) + f.px(24)
+        widths.push(one)
+        all += one
+    }
+    let right = w - f.px(10) - all
+    // Not over the commands in a narrow window.
+    if right < x + f.px(8) { right = x + f.px(8) }
+    for i in 0..widths.len() {
+        out.push(Spot { id: SPOT_SCOPE + i.to_i64(), r: box(right, y, widths[i], high) })
+        right += widths[i]
+    }
+    b.spots = move out
+}
+
+/// The folders of the path, as many as fit, counted from the innermost.
+priv fn Frame.place_crumbs(f: Frame, dc: u64, path: Rect, mut b: Bar, mut out: Vec<Spot>) needs { Paint } {
+    let widths: Vec<i32> = []
+    for c in b.crumbs {
+        let one = text_width(dc, std.bytes.of_str(c)) + f.px(16)
+        if one > f.px(260) { one = f.px(260) }
+        widths.push(one)
+    }
+    let gap = f.px(14)
+    let from = path.left + f.px(34)
+    // Some of the box stays free, to click on and type.
+    let room = path.right - f.px(40) - from
+    let first = widths.len()
+    let used: i32 = 0
+    while first > 0 && (first == widths.len() || used + widths[first - 1] + gap <= room) {
+        first -= 1
+        used += widths[first] + gap
+    }
+    b.skipped = first
+    let x = from
+    if first > 0 {
+        // Dots for the folders that are left out. They lead to the innermost of them.
+        let dots = f.px(26)
+        while first + 1 < widths.len() && used + dots + gap > room {
+            used -= widths[first] + gap
+            first += 1
+        }
+        b.skipped = first
+        out.push(Spot { id: SPOT_CRUMB + first.to_i64() - 1, r: box(x, path.top + f.px(4), dots, path.bottom - path.top - f.px(8)) })
+        x += dots + gap
+    }
+    for i in first..widths.len() {
+        let wide = if widths[i] < room { widths[i] } else { room }
+        if wide > 0 { out.push(Spot { id: SPOT_CRUMB + i.to_i64(), r: box(x, path.top + f.px(4), wide, path.bottom - path.top - f.px(8)) }) }
+        x += wide + gap
+    }
+}
+
+/// What is at a place in the window, or 0.
+pub fn Frame.spot_at(f: Frame, x: i32, y: i32) -> i64 {
+    std.hot.try_with_box<Bar, i64>(f.bar) { b =>
+        let id: i64 = 0
+        for s in b.spots { if s.r.holds(x, y) { id = s.id } }
+        id
+    } ?? 0
+}
+
+pub fn Bar.spot(b: Bar, id: i64) -> Rect {
+    for s in b.spots { if s.id == id { return s.r } }
+    Rect {}
+}
+
+/// Whether clicking a spot does anything now.
+pub fn Bar.enabled(b: Bar, id: i64) -> bool {
+    match id {
+        SPOT_BACK => b.back
+        SPOT_FORWARD => b.forward
+        SPOT_UP => b.up
+        SPOT_NEW_FOLDER => b.home
+        SPOT_PASTE => b.home && b.paste
+        SPOT_CUT | SPOT_COPY | SPOT_DELETE => b.picked > 0
+        SPOT_RENAME => b.picked == 1
+        _ => true
+    }
+}
+
+/// What the small window next to the mouse says about a spot.
+pub fn spot_tip(id: i64) -> str {
+    match id {
+        SPOT_BACK => "Back (Alt+Left)"
+        SPOT_FORWARD => "Forward (Alt+Right)"
+        SPOT_UP => "Up one folder (Alt+Up)"
+        SPOT_REFRESH => "Refresh (F5)"
+        SPOT_CLEAR => "Clear the search (Esc)"
+        SPOT_NEW_TAB => "New tab (Ctrl+T)"
+        SPOT_NEW_FOLDER => "Make a new folder (Ctrl+Shift+N)"
+        SPOT_CUT => "Cut (Ctrl+X)"
+        SPOT_COPY => "Copy (Ctrl+C)"
+        SPOT_PASTE => "Paste (Ctrl+V)"
+        SPOT_RENAME => "Rename (F2)"
+        SPOT_DELETE => "Delete (Del)"
+        SPOT_MORE => "More"
+        50 => "Search file names on all drives"
+        51 => "Search file names in this folder and below"
+        52 => "Search the text inside files in this folder and below"
+        _ => if id >= SPOT_TAB_CLOSE && id < SPOT_CRUMB { "Close tab (Ctrl+W)" } else { "" }
+    }
+}
+
+priv fn spot_glyph(id: i64) -> u32 {
+    match id {
+        SPOT_BACK => 0xE72B
+        SPOT_FORWARD => 0xE72A
+        SPOT_UP => 0xE74A
+        SPOT_REFRESH => 0xE72C
+        SPOT_NEW_FOLDER => 0xE8F4
+        SPOT_CUT => 0xE8C6
+        SPOT_COPY => 0xE8C8
+        SPOT_PASTE => 0xE77F
+        SPOT_RENAME => 0xE8AC
+        SPOT_DELETE => 0xE74D
+        SPOT_MORE => 0xE712
+        _ => 0
+    }
+}
+
+// ---- drawing ----
+
+pub fn paint_window(f: Frame, h: u64) needs { Ui, Paint, Smooth } {
+    let s = Sheet.begin(h)
+    let old = Paint.choose(s.dc, f.font)
+    let foot = s.high - f.foot_height()
+    let top = f.bar_height()
+    let split = f.split_x(s.wide)
+    let _ = std.hot.try_with_box<Bar, ()>(f.bar) { b =>
+        if s.part.top < top { paint_bar(f, s, b) }
+        // Between the tree and the list.
+        fill(s.dc, Rect { left: split, top, right: s.wide, bottom: foot }, f.look.paper)
+        fill(s.dc, Rect { left: 0, top, right: split, bottom: foot }, f.look.side)
+        fill(s.dc, Rect { left: split, top, right: split + 1, bottom: foot }, f.look.line)
+        fill(s.dc, Rect { left: 0, top: foot, right: s.wide, bottom: s.high }, f.look.bar)
+        fill(s.dc, Rect { left: 0, top: foot, right: s.wide, bottom: foot + 1 }, f.look.line)
+    }
+    let _ = Paint.choose(s.dc, old)
+    s.finish()
+}
+
+priv fn paint_bar(f: Frame, s: Sheet, b: Bar) needs { Ui, Paint, Smooth } {
+    let dc = s.dc
+    let p = f.look
+    let strip = f.px(STRIP)
+    fill(dc, Rect { left: 0, top: 0, right: s.wide, bottom: strip }, p.strip)
+    paint_tabs(f, dc, b)
+    fill(dc, Rect { left: 0, top: strip, right: s.wide, bottom: f.bar_height() }, p.bar)
+    fill(dc, Rect { left: 0, top: f.bar_height() - 1, right: s.wide, bottom: f.bar_height() }, p.line)
+    // The edge Windows leaves to us, as the title bar is ours.
+    if Ui.is_zoomed(f.top) == 0 { fill(dc, Rect { left: 0, top: 0, right: s.wide, bottom: 1 }, if b.active { mix(p.strip, p.ink, 24) } else { p.line }) }
+
+    let _ = Paint.choose(dc, f.glyphs)
+    for c in b.spots {
+        let glyph = spot_glyph(c.id)
+        if glyph == 0 { continue }
+        let on = b.enabled(c.id)
+        if on { lit(f, dc, b, c, p.bar, 5) }
+        let r = if c.id == SPOT_NEW_FOLDER { Rect { left: c.r.left, top: c.r.top, right: c.r.left + f.px(34), bottom: c.r.bottom } } else { c.r }
+        draw_glyph(dc, glyph, r, if on { p.ink } else { p.faint })
+    }
+    let _ = Paint.choose(dc, f.font)
+    let _ = Paint.text_color(dc, if b.home { p.ink } else { p.faint })
+    let r = b.spot(SPOT_NEW_FOLDER)
+    draw_text(dc, b"New folder", Rect { left: r.left + f.px(34), top: r.top, right: r.right, bottom: r.bottom }, .Left)
+    // The lines that set the groups of commands apart.
+    for id in [SPOT_CUT, SPOT_MORE] {
+        let r = b.spot(id)
+        fill(dc, Rect { left: r.left - f.px(6), top: r.top + f.px(6), right: r.left - f.px(6) + 1, bottom: r.bottom - f.px(6) }, p.line)
+    }
+    paint_path(f, dc, b)
+    paint_search(f, dc, b)
+    paint_scopes(f, dc, b)
+    paint_window_buttons(f, dc, b)
+}
+
+/// Lights a spot up when the mouse is on it.
+priv fn lit(f: Frame, dc: u64, b: Bar, s: Spot, base: u32, radius: i32) needs { Paint, Smooth } {
+    if b.hot != s.id { return }
+    round_box(dc, s.r, f.px(radius), if b.down == s.id { f.look.pressed(base) } else { f.look.over(base) })
+}
+
+priv fn paint_tabs(f: Frame, dc: u64, b: Bar) needs { Paint, Smooth } {
+    let p = f.look
+    for i in 0..b.tabs.len() {
+        let id = SPOT_TAB + i.to_i64()
+        let r = b.spot(id)
+        let front = i == b.now
+        let cross = b.spot(SPOT_TAB_CLOSE + i.to_i64())
+        let hot = b.hot == id || b.hot == id + SPOT_TAB_CLOSE - SPOT_TAB
+        // Longer than it is, so that only the upper corners are round.
+        let shape = Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom + f.px(8) }
+        if front { round_box(dc, shape, f.px(8), p.bar) } else if hot { round_box(dc, shape, f.px(8), mix(p.strip, p.bar, 60)) }
+        let y = (r.top + r.bottom - f.icon_size) / 2
+        let _ = Paint.icon(f.draw_icon, f.icons, b.tabs[i].icon, dc, r.left + f.px(10), y, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 1)
+        let _ = Paint.text_color(dc, if front { p.ink } else { p.dim })
+        let to = if cross.right > 0 { cross.left - f.px(2) } else { r.right - f.px(6) }
+        draw_text(dc, std.bytes.of_str(b.tabs[i].title), Rect { left: r.left + f.px(17) + f.icon_size, top: r.top, right: to, bottom: r.bottom }, .Left)
+        if cross.right > 0 && (front || hot) {
+            lit(f, dc, b, Spot { id: SPOT_TAB_CLOSE + i.to_i64(), r: cross }, if front { p.bar } else { p.strip }, 4)
+            let old = Paint.choose(dc, f.small_glyphs)
+            draw_glyph(dc, 0xE711, cross, if front { p.ink } else { p.dim })
+            let _ = Paint.choose(dc, old)
+        }
+        // A thin line between two tabs in the back.
+        if !front && !hot && i + 1 < b.tabs.len() && i + 1 != b.now { fill(dc, Rect { left: r.right, top: r.top + f.px(9), right: r.right + 1, bottom: r.bottom - f.px(9) }, p.edge) }
+    }
+    let plus = Spot { id: SPOT_NEW_TAB, r: b.spot(SPOT_NEW_TAB) }
+    lit(f, dc, b, plus, p.strip, 5)
+    let old = Paint.choose(dc, f.small_glyphs)
+    draw_glyph(dc, 0xE710, plus.r, p.ink)
+    let _ = Paint.choose(dc, old)
+}
+
+priv fn paint_path(f: Frame, dc: u64, b: Bar) needs { Ui, Paint, Smooth } {
+    let p = f.look
+    let r = b.spot(SPOT_PATH)
+    framed_box(dc, r, f.px(5), p.field, if Ui.focus() == f.address { p.accent } else { p.edge }, 1)
+    // The icon of the folder on screen.
+    if b.now < b.tabs.len() {
+        let _ = Paint.icon(f.draw_icon, f.icons, b.tabs[b.now].icon, dc, r.left + f.px(10), (r.top + r.bottom - f.icon_size) / 2, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 1)
+    }
+    if b.editing { return }
+    for i in (if b.skipped > 0 { b.skipped - 1 } else { 0 })..b.crumbs.len() {
+        let c = Spot { id: SPOT_CRUMB + i.to_i64(), r: b.spot(SPOT_CRUMB + i.to_i64()) }
+        lit(f, dc, b, c, p.field, 4)
+        let last = i + 1 == b.crumbs.len()
+        let _ = Paint.text_color(dc, if last || b.hot == c.id { p.ink } else { p.dim })
+        let name = if i < b.skipped { "\u{2026}" } else { b.crumbs[i].clone() }
+        draw_text(dc, std.bytes.of_str(name), Rect { left: c.r.left + f.px(8), top: c.r.top, right: c.r.right - f.px(8) + 1, bottom: c.r.bottom }, .Left)
+        if !last {
+            let old = Paint.choose(dc, f.tiny_glyphs)
+            draw_glyph(dc, 0xE76C, Rect { left: c.r.right, top: c.r.top, right: c.r.right + f.px(14), bottom: c.r.bottom }, p.dim)
+            let _ = Paint.choose(dc, old)
+        }
+    }
+}
+
+priv fn paint_search(f: Frame, dc: u64, b: Bar) needs { Ui, Paint, Smooth } {
+    let p = f.look
+    let typing = Ui.focus() == f.search
+    let r = b.spot(SPOT_SEARCH)
+    framed_box(dc, r, f.px(5), p.field, if typing { p.accent } else { p.edge }, 1)
+    let old = Paint.choose(dc, f.small_glyphs)
+    draw_glyph(dc, 0xE721, Rect { left: r.left + f.px(4), top: r.top, right: r.left + f.px(32), bottom: r.bottom }, if typing { p.accent_ink } else { p.dim })
+    if b.query {
+        let c = Spot { id: SPOT_CLEAR, r: b.spot(SPOT_CLEAR) }
+        lit(f, dc, b, c, p.field, 4)
+        draw_glyph(dc, 0xE711, c.r, p.dim)
+    }
+    let _ = Paint.choose(dc, old)
+}
+
+/// Where to search: three choices next to each other.
+priv fn paint_scopes(f: Frame, dc: u64, b: Bar) needs { Paint, Smooth } {
+    let p = f.look
+    let whole = b.spot(SPOT_SCOPE)
+    whole.right = b.spot(SPOT_SCOPE + 2).right
+    framed_box(dc, whole, f.px(5), p.field, p.edge, 1)
+    for i in 0..3i64 {
+        let s = Spot { id: SPOT_SCOPE + i, r: b.spot(SPOT_SCOPE + i) }
+        let inner = Rect { left: s.r.left + f.px(3), top: s.r.top + f.px(3), right: s.r.right - f.px(3), bottom: s.r.bottom - f.px(3) }
+        if b.scope == i {
+            round_box(dc, inner, f.px(4), mix(p.field, p.accent, if p.dark { 55 } else { 22 }))
+        } else {
+            lit(f, dc, b, Spot { id: s.id, r: inner }, p.field, 4)
+        }
+        let _ = Paint.text_color(dc, if b.scope == i || b.hot == s.id { p.ink } else { p.dim })
+        draw_text(dc, std.bytes.of_str(SCOPE_NAMES[i.to_u64()]), s.r, .Middle)
+    }
+}
+
+priv fn paint_window_buttons(f: Frame, dc: u64, b: Bar) needs { Ui, Paint } {
+    let p = f.look
+    let old = Paint.choose(dc, f.small_glyphs)
+    let zoomed = Ui.is_zoomed(f.top) != 0
+    for id in [SPOT_SMALLEST, SPOT_LARGEST, SPOT_CLOSE] {
+        let r = b.spot(id)
+        r.top = if zoomed { 0 } else { 1 }
+        let hot = b.hot == id
+        let ink = if b.active { p.ink } else { p.dim }
+        if hot && id == SPOT_CLOSE {
+            // The red every program has here.
+            fill(dc, r, if b.down == id { 0x20_1BB0 } else { 0x23_11E8 })
+            ink = 0xFF_FFFF
+        } else if hot {
+            fill(dc, r, if b.down == id { p.pressed(p.strip) } else { p.over(p.strip) })
+        }
+        let glyph: u32 = match id {
+            SPOT_SMALLEST => 0xE921
+            SPOT_LARGEST => if zoomed { 0xE923 } else { 0xE922 }
+            _ => 0xE8BB
+        }
+        draw_glyph(dc, glyph, r, ink)
+    }
+    let _ = Paint.choose(dc, old)
+}
+
+// ---- the mouse ----
+
+/// Asks for the bar to be drawn again.
+pub fn Frame.redraw_bar(f: Frame) needs { Ui } {
+    let r = Rect {}
+    let _ = Ui.client_rect(f.top, mut r)
+    r.bottom = f.bar_height()
+    let _ = Ui.invalidate_part(f.top, r, 0)
+}
+
+/// The mouse is on `id` now, with `down` pressed.
+pub fn Frame.touch(f: Frame, id: i64, down: i64) needs { Ui } {
+    let changed = std.hot.try_with_box_mut<Bar, Vec<Rect>>(f.bar) { mut b =>
+        let out: Vec<Rect> = []
+        if b.hot != id || b.down != down {
+            for one in [b.hot, id, b.down, down] {
+                if one == 0 { continue }
+                // A tab lights up as a whole, also when the mouse is on its cross.
+                let whole = if one >= SPOT_TAB_CLOSE && one < SPOT_CRUMB { one - SPOT_TAB_CLOSE + SPOT_TAB } else { one }
+                let r = b.spot(whole)
+                out.push(Rect { left: r.left - 1, top: r.top, right: r.right + 1, bottom: r.bottom })
+            }
+            b.hot = id
+            b.down = down
+        }
+        out
+    } ?? []
+    if changed.len() == 0 { return }
+    for r in changed { let _ = Ui.invalidate_part(f.top, r, 0) }
+    f.aim_tip(if spot_tip(id).is_empty() || down != 0 { Rect {} } else { std.hot.try_with_box<Bar, Rect>(f.bar) { b => b.spot(id) } ?? Rect {} })
+}
+
+/// The spot that was pressed and not let go of yet.
+pub fn Frame.pressed_spot(f: Frame) -> i64 { std.hot.try_with_box<Bar, i64>(f.bar) { b => b.down } ?? 0 }

@@ -139,6 +139,7 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
         a.names.next_check = now + CHECK_EVERY
         if a.open_names() {
             a.names.next_look = 0
+            a.show_count()
             // The results on screen are numbers in the old index.
             if a.searching() && !(a.seeking() && a.seek.inside) { a.run_search(false) }
         }
@@ -158,6 +159,14 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
         a.run_search(true)
         a.names.next_rerun = std.perf.now_ns() + a.names.search_us * 1000 * 10
     }
+}
+
+/// Says at the bottom right how much can be searched.
+pub fn App.show_count(a: App) needs { Ui, Sys } {
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let n = match try index.Index.open(m.view_of()) { .Ok(ix) => ix.count, .Err(_) => 0 }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    let _ = Ui.set_text(a.f.note, winapi.wide(if n == 0 { "" } else { "${count_text(n)} files and folders indexed" }))
 }
 
 pub fn App.searching(a: App) -> bool { std.hot.with_box<View, bool>(a.f.view) { v => v.searching } }
@@ -202,7 +211,7 @@ priv fn App.fit_scope(mut a: App, ix: index.Index, o: index.Overlay, path: Vec<u
 /// is as fast as the others.
 priv fn App.prepare_scope(mut a: App) needs { Ui, Sys } {
     let path = a.tabs[a.now].path.clone()
-    if path.len() == 0 || Ui.send(a.f.scope, CB_GETCURSEL, 0, 0) != SCOPE_FOLDER { return }
+    if path.len() == 0 || a.scope != SCOPE_FOLDER { return }
     let v = a.take_view()
     let m = std.hot.box_take<std.ReadMap>(a.f.map)
     match try index.Index.open(m.view_of()) {
@@ -228,7 +237,7 @@ pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, s
         return
     }
     let begun = std.perf.now_ns()
-    let where = Ui.send(a.f.scope, CB_GETCURSEL, 0, 0)
+    let where = a.scope
     let path: Vec<u8> = if where == SCOPE_ALL { [] } else { a.tabs[a.now].path.clone() }
     if where == SCOPE_INSIDE_FILES || !a.names.ready() || !a.is_indexed(path) {
         a.plan_seek(text, path, where == SCOPE_INSIDE_FILES)
@@ -259,6 +268,9 @@ pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, s
             v.found = move hits
             v.searching = true
             v.seeking = false
+            v.waiting = false
+            v.scope = where
+            v.words = [t.needle.clone() for t in query.terms]
             v.hits = model.Listing.of(.Results, [])
             a.names.asked = .Some(Asked { query: query.clone(), inside: path.clone(), version: v.overlay.version })
         }
@@ -288,7 +300,7 @@ pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, s
 
 pub fn App.show_found(a: App, count: u64) needs { Ui, Sys } {
     let tenths = (a.names.search_us + 50) / 100
-    a.say("  ${count_text(count)} ${if count == 1 { "result" } else { "results" }} in ${tenths / 10}.${tenths % 10} ms")
+    a.say("${count_text(count)} ${if count == 1 { "result" } else { "results" }} in ${tenths / 10}.${tenths % 10} ms")
 }
 
 /// The items selected among the results.

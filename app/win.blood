@@ -137,20 +137,13 @@ pub struct HeadItem {
     pad2: u32 = 0
 }
 
-/// `TCITEMW`.
+/// `TTTOOLINFOW`, up to the parameter. The text is asked for with a notice.
 @repr(C) @derive(Copy)
-pub struct TabItem { mask: u32, state: u32 = 0, state_mask: u32 = 0, pad: u32 = 0, text: u64 = 0, text_max: i32 = 0, image: i32 = 0, param: i64 = 0 }
+pub struct TipTool { size: u32 = 64, flags: u32, hwnd: u64, id: u64 = 1, r: Rect = Rect {}, instance: u64 = 0, text: u64 = 0xFFFF_FFFF_FFFF_FFFF, param: i64 = 0 }
 
+/// `TRACKMOUSEEVENT`.
 @repr(C) @derive(Copy)
-pub struct TabHit { x: i32, y: i32, flags: u32 = 0 }
-
-/// `TBBUTTON`.
-@repr(C) @derive(Copy)
-pub struct ToolButton { image: i32 = -2, command: i32, state: u8 = 4, style: u8 = 0, pad0: u16 = 0, pad1: u32 = 0, data: u64 = 0, text: u64 }
-
-/// `NMTBGETINFOTIPW`.
-@repr(C) @derive(Copy)
-pub struct ToolTip { notice: Notice, text: u64, text_max: i32, item: i32, param: i64 }
+pub struct MouseTrack { size: u32 = 24, flags: u32, hwnd: u64, hover: u32 = 0, pad: u32 = 0 }
 
 /// `TVITEMEXW`.
 @repr(C) @derive(Copy)
@@ -251,6 +244,13 @@ pub extern service Ui {
     fn update(h: u64) -> i32 = "UpdateWindow"
     fn flush() -> i32 = "GdiFlush"
     fn invalidate(h: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn invalidate_part(h: u64, r: Rect, erase: i32) -> i32 = "InvalidateRect"
+    fn call_old(proc: u64, h: u64, m: u32, w: u64, l: i64) -> i64 = "CallWindowProcW"
+    fn set_callback(h: u64, at: i32, proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>) -> u64 = "SetWindowLongPtrW"
+    fn track_mouse(t: MouseTrack) -> i32 = "TrackMouseEvent"
+    fn is_zoomed(h: u64) -> i32 = "IsZoomed"
+    fn metric_for(which: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi"
+    fn system_setting(what: u32, n: u32, @ptr mut out: [u8], flags: u32) -> i32 = "SystemParametersInfoW"
     fn peek(mut m: Msg, h: u64, low: u32, high: u32, how: u32) -> i32 = "PeekMessageW"
     fn translate(m: Msg) -> i32 = "TranslateMessage"
     fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
@@ -262,13 +262,10 @@ pub extern service Ui {
     fn send_column(h: u64, m: u32, w: u64, c: ListColumn) -> i64 = "SendMessageW"
     fn send_item(h: u64, m: u32, w: u64, i: ListItem) -> i64 = "SendMessageW"
     fn send_head(h: u64, m: u32, w: u64, mut i: HeadItem) -> i64 = "SendMessageW"
-    fn send_tab(h: u64, m: u32, w: u64, i: TabItem) -> i64 = "SendMessageW"
-    fn send_tab_hit(h: u64, m: u32, w: u64, mut i: TabHit) -> i64 = "SendMessageW"
-    fn send_button(h: u64, m: u32, w: u64, b: ToolButton) -> i64 = "SendMessageW"
+    fn send_tool(h: u64, m: u32, w: u64, t: TipTool) -> i64 = "SendMessageW"
     fn send_insert(h: u64, m: u32, w: u64, i: TreeInsert) -> i64 = "SendMessageW"
     fn send_tree(h: u64, m: u32, w: u64, mut i: TreeItem) -> i64 = "SendMessageW"
     fn send_tree_hit(h: u64, m: u32, w: u64, mut i: TreeHit) -> i64 = "SendMessageW"
-    fn send_parts(h: u64, m: u32, w: u64, @ptr parts: [i32]) -> i64 = "SendMessageW"
     fn move_window(h: u64, x: i32, y: i32, w: i32, hh: i32, repaint: i32) -> i32 = "MoveWindow"
     fn place(h: u64, after: u64, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32 = "SetWindowPos"
     fn client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect"
@@ -284,6 +281,8 @@ pub extern service Ui {
     fn set_focus(h: u64) -> u64 = "SetFocus"
     fn focus() -> u64 = "GetFocus"
     fn parent(h: u64) -> u64 = "GetParent"
+    fn ancestor(h: u64, how: u32) -> u64 = "GetAncestor"
+    fn window_at(p: Point) -> u64 = "WindowFromPoint"
     fn metric(which: i32) -> i32 = "GetSystemMetrics"
     fn capture(h: u64) -> u64 = "SetCapture"
     fn release_capture() -> i32 = "ReleaseCapture"
@@ -325,6 +324,7 @@ pub extern service Ui {
     fn next_change(h: u64) -> i32 = "FindNextChangeNotification"
     fn close_change(h: u64) -> i32 = "FindCloseChangeNotification"
     @c_symbol("fx_window") fn window_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("fx_head") fn head_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
 }
 
 /// Calls any thread may make.
@@ -356,6 +356,7 @@ pub shareable extern service Sys {
     fn size_text(bytes: i64, @ptr mut out: [u16], room: u32) -> u64 = "StrFormatByteSizeW"
     fn error_text(flags: u32, source: u64, code: u32, language: u32, @ptr mut out: [u16], room: u32, more: u64) -> u32 = "FormatMessageW"
     fn registry_number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut out: u32, mut len: u32) -> i32 = "RegGetValueW"
+    fn registry_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, mut value: u32, n: u32) -> i32 = "RegSetKeyValueW"
     fn com_start(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
     fn com_stop() = "CoUninitialize"
     fn ole_start(reserved: u64) -> i32 = "OleInitialize"
@@ -374,7 +375,25 @@ pub shareable extern service Sys {
 pub const WM_DESTROY: u32 = 0x2
 pub const WM_SIZE: u32 = 0x5
 pub const WM_ACTIVATE: u32 = 0x6
+pub const WM_SETFOCUS: u32 = 0x7
+pub const WM_PAINT: u32 = 0xF
 pub const WM_CLOSE: u32 = 0x10
+pub const WM_ERASEBKGND: u32 = 0x14
+pub const WM_SYSCOLORCHANGE: u32 = 0x15
+pub const WM_SETTINGCHANGE: u32 = 0x1A
+pub const WM_GETMINMAXINFO: u32 = 0x24
+pub const WM_NCCALCSIZE: u32 = 0x83
+pub const WM_NCHITTEST: u32 = 0x84
+pub const WM_NCMOUSEMOVE: u32 = 0xA0
+pub const WM_NCLBUTTONDOWN: u32 = 0xA1
+pub const WM_NCLBUTTONUP: u32 = 0xA2
+pub const WM_CTLCOLOREDIT: u32 = 0x133
+pub const WM_CTLCOLORSTATIC: u32 = 0x138
+pub const WM_LBUTTONDBLCLK: u32 = 0x203
+pub const WM_MBUTTONDOWN: u32 = 0x207
+pub const WM_NCMOUSELEAVE: u32 = 0x2A2
+pub const WM_MOUSELEAVE: u32 = 0x2A3
+pub const WM_THEMECHANGED: u32 = 0x31A
 pub const WM_SETCURSOR: u32 = 0x20
 pub const WM_SETFONT: u32 = 0x30
 pub const WM_CONTEXTMENU: u32 = 0x7B
@@ -399,8 +418,6 @@ pub const WM_NEWS: u32 = 0x8001
 pub const WS_CHILD: u32 = 0x4000_0000
 pub const WS_VISIBLE: u32 = 0x1000_0000
 pub const WS_TABSTOP: u32 = 0x1_0000
-pub const WS_BORDER: u32 = 0x80_0000
-pub const WS_VSCROLL: u32 = 0x20_0000
 /// WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
 pub const WS_TOP: u32 = 0x02CF_0000
 
@@ -440,11 +457,10 @@ pub const LVN_BEGINLABELEDITW: u32 = 0xFFFF_FF51
 pub const LVN_ENDLABELEDITW: u32 = 0xFFFF_FF50
 pub const LVN_GETDISPINFOW: u32 = 0xFFFF_FF4F
 pub const LVN_ODFINDITEMW: u32 = 0xFFFF_FF4D
-pub const TCN_SELCHANGE: u32 = 0xFFFF_FDD9
 pub const NM_CUSTOMDRAW: u32 = 0xFFFF_FFF4
 pub const TVN_SELCHANGEDW: u32 = 0xFFFF_FE3D
+pub const TTN_GETDISPINFOW: u32 = 0xFFFF_FDEE
 pub const TVN_ITEMEXPANDINGW: u32 = 0xFFFF_FE3A
-pub const TBN_GETINFOTIPW: u32 = 0xFFFF_FD31
 
 pub const LVIF_TEXT: u32 = 1
 pub const LVIF_IMAGE: u32 = 2
@@ -455,20 +471,7 @@ pub const LVIS_SELECTED: u32 = 2
 pub const LVIS_CUT: u32 = 4
 pub const LVIS_OVERLAY: u32 = 0xF00
 
-pub const TCM_GETITEMRECT: u32 = 0x130A
-pub const TCM_DELETEITEM: u32 = 0x1308
-pub const TCM_GETCURSEL: u32 = 0x130B
-pub const TCM_SETCURSEL: u32 = 0x130C
-pub const TCM_HITTEST: u32 = 0x130D
-pub const TCM_SETPADDING: u32 = 0x132B
-pub const TCM_SETITEMW: u32 = 0x133D
-pub const TCM_INSERTITEMW: u32 = 0x133E
 
-pub const TB_ENABLEBUTTON: u32 = 0x401
-pub const TB_BUTTONSTRUCTSIZE: u32 = 0x41E
-pub const TB_SETBUTTONSIZE: u32 = 0x41F
-pub const TB_SETBITMAPSIZE: u32 = 0x420
-pub const TB_ADDBUTTONSW: u32 = 0x444
 
 pub const TVM_DELETEITEM: u32 = 0x1101
 pub const TVM_EXPAND: u32 = 0x1102
@@ -481,16 +484,12 @@ pub const TVM_SETEXTENDEDSTYLE: u32 = 0x112C
 pub const TVM_INSERTITEMW: u32 = 0x1132
 pub const TVM_SETITEMW: u32 = 0x113F
 
-pub const SB_SETPARTS: u32 = 0x404
-pub const SB_SETTEXTW: u32 = 0x40B
 pub const EM_SETSEL: u32 = 0xB1
 pub const EM_SETMARGINS: u32 = 0xD3
 pub const EM_SETCUEBANNER: u32 = 0x1501
-pub const CB_ADDSTRING: u32 = 0x143
-pub const CB_GETCURSEL: u32 = 0x147
-pub const CB_SETCURSEL: u32 = 0x14E
+pub const EN_SETFOCUS: u32 = 0x100
+pub const EN_KILLFOCUS: u32 = 0x200
 pub const EN_CHANGE: u32 = 0x300
-pub const CBN_SELCHANGE: u32 = 1
 
 pub const VK_BACK: u64 = 0x08
 pub const VK_TAB: u64 = 0x09

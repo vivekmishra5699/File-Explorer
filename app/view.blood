@@ -27,8 +27,25 @@ pub struct View {
     /// Paths that were cut and not pasted yet, in lower case.
     cut: Set<Vec<u8>>
     link_overlay: u32 = 0
+    /// The words that were searched for, in lower case, to mark in the names.
+    words: Vec<Vec<u8>> = []
+    /// A search through folders is still going on.
+    waiting: bool = false
+    /// Where the results come from: one of the scopes.
+    scope: i64 = 0
     /// How often the rows were drawn, for `--bench-ui`.
     draws: u64 = 0
+}
+
+/// What to say when there are no rows, and what may help.
+pub fn View.nothing(v: View) -> (str, str) {
+    if !v.searching { return if v.listing.path.len() > 0 { ("This folder is empty", "") } else { ("", "") } }
+    if v.waiting { return ("Searching\u{2026}", "") }
+    match v.scope {
+        SCOPE_FOLDER => ("Nothing found in this folder", "Choose \"All drives\" to search everywhere.")
+        SCOPE_INSIDE_FILES => ("No file in this folder has this text", "")
+        _ => ("Nothing found", "Check the spelling, or try fewer letters.")
+    }
 }
 
 /// One row, whether it comes from a folder or from the index.
@@ -204,7 +221,16 @@ priv fn View.icon_state(v: View, data: [u8], i: u64, e: Entry) -> u32 {
 }
 
 /// Everything needed to draw one row.
-pub struct RowLook { cells: Vec<Vec<u8>> = [], right: Vec<bool> = [], icon: i32, state: u32 }
+pub struct RowLook {
+    cells: Vec<Vec<u8>> = []
+    right: Vec<bool> = []
+    /// The places in the name that were searched for.
+    marks: Vec<(u64, u64)> = []
+    /// How full a drive is, in thousandths; below 0 for everything else.
+    full: i32 = -1
+    icon: i32
+    state: u32
+}
 
 pub fn View.row_look(mut v: View, data: [u8], i: u64) -> Option<RowLook> needs { Sys } {
     let .Some(e) = v.entry(data, i) else { return .None }
@@ -213,6 +239,8 @@ pub fn View.row_look(mut v: View, data: [u8], i: u64) -> Option<RowLook> needs {
         out.cells.push(v.cell(data, i, c, e))
         out.right.push(c is .Size | .Total | .Free)
     }
+    if v.searching && v.words.len() > 0 { out.marks = index.marks_of(e.name, v.words) }
+    if !v.searching && v.listing.kind is .Drives && e.size > 0 && e.mtime <= e.size { out.full = ((e.size - e.mtime) / 1024 * 1000 / (e.size / 1024 + 1)).to_i32() }
     .Some(move out)
 }
 

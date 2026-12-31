@@ -1,4 +1,5 @@
-/// The window: its controls, where they go, and the callback Windows calls.
+/// The window: its controls, where they go, and the callback Windows calls. The title bar is part of
+/// the window's own area, so that the tabs can be in it.
 ///
 /// The callback does only what can't wait: it answers what a cell shows, lays the controls out and
 /// notes everything else down as an event. The main loop owns all state and handles events in order.
@@ -8,39 +9,55 @@ namespace app
 @derive(Copy)
 pub struct Frame {
     top: u64 = 0
-    tabs: u64 = 0
-    tools: u64 = 0
     address: u64 = 0
     search: u64 = 0
-    scope: u64 = 0
     tree: u64 = 0
     list: u64 = 0
+    /// The names above the columns, and what drew them before this program did.
+    head: u64 = 0
+    old_head: u64 = 0
+    old_list: u64 = 0
     status: u64 = 0
+    note: u64 = 0
+    tip: u64 = 0
     dpi: i32 = 96
     /// Width of the tree.
-    split: i32 = 210
+    split: i32 = 220
     font: u64 = 0
+    big_font: u64 = 0
     glyphs: u64 = 0
-    /// Handles of the shared state: `View`, the mapped index, and the events.
+    small_glyphs: u64 = 0
+    tiny_glyphs: u64 = 0
+    big_glyphs: u64 = 0
+    /// Handles of the shared state: `View`, the mapped index, the events, and `Bar`.
     view: u64 = 0
     map: u64 = 0
     inbox: u64 = 0
+    bar: u64 = 0
     /// The shell menu that is open, which draws some of its own items.
     menu: u64 = 0
-    /// For drawing the rows: the list's theme, its icons, their size, and what draws one.
-    theme: u64 = 0
+    /// For drawing icons: the system's small and large ones, their size, and what draws one.
     icons: u64 = 0
+    large_icons: u64 = 0
     icon_size: i32 = 16
     draw_icon: u64 = 0
+    look: Palette = Palette {}
+    parts: DarkParts = DarkParts {}
+    /// Fill the boxes to type in, and the line at the bottom.
+    field_brush: u64 = 0
+    bar_brush: u64 = 0
 }
 
 @derive(Copy, Eq)
 pub enum What {
     SearchTyped
-    ScopePicked
-    TabPicked
-    /// `a` is the button.
-    Tool
+    /// `a` is the spot, `b` 1 for the middle button.
+    Pressed
+    /// The path isn't being typed any more.
+    AddressLeft
+    Resized
+    /// Windows changed between light and dark, or its accent colour.
+    LookChanged
     /// `a` is the row.
     Opened
     /// `a` is the column.
@@ -58,7 +75,7 @@ pub enum What {
     /// `a` is the message, `b` the place in the window.
     SplitMoved
     Rescaled
-    /// `a` is whether the window came to the front.
+    /// `a` is whether the window came to the front, `b` what had the keyboard.
     Activated
     CloseWanted
 }
@@ -67,18 +84,13 @@ pub struct Event { what: What, a: i64 = 0, b: i64 = 0, c: i64 = 0, text: Vec<u8>
 
 pub struct Inbox { events: Vec<Event> = [] }
 
-pub const TOOL_BACK: i64 = 1
-pub const TOOL_FORWARD: i64 = 2
-pub const TOOL_UP: i64 = 3
-pub const TOOL_REFRESH: i64 = 4
-
 pub fn Frame.px(f: Frame, n: i32) -> i32 { n * f.dpi / 96 }
 
 /// Notes an event down for the main loop. A run of the same changes counts once.
-priv fn note(f: Frame, move e: Event) {
+fn note(f: Frame, move e: Event) {
     let _ = std.hot.try_with_box_mut<Inbox, ()>(f.inbox) { mut box =>
         let n = box.events.len()
-        let once = e.what == .SelectionChanged || e.what == .SearchTyped
+        let once = e.what == .SelectionChanged || e.what == .SearchTyped || e.what == .Resized
         if once && n > 0 && box.events[n - 1].what == e.what { return }
         box.events.push(e.clone())
     }
@@ -87,39 +99,28 @@ priv fn note(f: Frame, move e: Event) {
 // ---- layout ----
 
 /// Puts every control in its place for a window of `w` by `h`.
-pub fn Frame.lay_out(f: Frame, w: i32, h: i32) needs { Ui } {
+pub fn Frame.lay_out(f: Frame, w: i32, h: i32) needs { Ui, Paint } {
     if f.list == 0 || w <= 0 || h <= 0 { return }
-    let gap = f.px(6)
-    let tabs_h = f.px(27)
-    let bar_h = f.px(36)
-    let field_h = f.px(22)
-    let field_y = tabs_h + (bar_h - field_h) / 2
-    let tools_w = f.px(4 * 32)
-    let scope_w = f.px(118)
-    let search_w = w / 4
-    if search_w < f.px(150) { search_w = f.px(150) }
-    if search_w > f.px(340) { search_w = f.px(340) }
-    let address_x = gap + tools_w + gap
-    let scope_x = w - gap - scope_w
-    let search_x = scope_x - gap - search_w
-    let address_w = search_x - gap - address_x
-    if address_w < f.px(60) { address_w = f.px(60) }
+    f.plan_bar()
+    let (path, search) = f.fields(w)
+    let line = f.px(17)
+    let y = path.top + (path.bottom - path.top - line) / 2
+    let _ = Ui.move_window(f.address, path.left + f.px(34), y, path.right - path.left - f.px(44), line, 1)
+    let _ = Ui.move_window(f.search, search.left + f.px(34), y, search.right - search.left - f.px(66), line, 1)
 
-    let _ = Ui.move_window(f.tabs, 0, 0, w, tabs_h, 1)
-    let _ = Ui.move_window(f.tools, gap, tabs_h + (bar_h - f.px(30)) / 2, tools_w, f.px(30), 1)
-    let _ = Ui.move_window(f.address, address_x, field_y, address_w, field_h, 1)
-    let _ = Ui.move_window(f.search, search_x, field_y, search_w, field_h, 1)
-    let _ = Ui.move_window(f.scope, scope_x, field_y, scope_w, f.px(200), 1)
-
-    let _ = Ui.send(f.status, WM_SIZE, 0, 0)
-    let bar = Rect {}
-    let _ = Ui.window_rect(f.status, mut bar)
-    let y = tabs_h + bar_h
-    let body_h = h - y - (bar.bottom - bar.top)
-    if body_h < 0 { body_h = 0 }
+    let top = f.bar_height()
+    let foot = f.foot_height()
+    let body = h - top - foot
+    if body < 0 { body = 0 }
     let split = f.split_x(w)
-    let _ = Ui.move_window(f.tree, 0, y, split, body_h, 1)
-    let _ = Ui.move_window(f.list, split + f.px(4), y, w - split - f.px(4), body_h, 1)
+    let gap = f.px(5)
+    let _ = Ui.move_window(f.tree, 0, top + f.px(6), split - 1, body - f.px(6), 1)
+    let _ = Ui.move_window(f.list, split + gap, top, w - split - gap, body, 1)
+    let note_w = f.px(330)
+    if note_w > w / 2 { note_w = w / 2 }
+    let _ = Ui.move_window(f.status, f.px(14), h - foot + 1, w - note_w - f.px(28), foot - 1, 1)
+    let _ = Ui.move_window(f.note, w - note_w - f.px(14), h - foot + 1, note_w, foot - 1, 1)
+    let _ = Ui.invalidate(f.top, 0, 0)
 }
 
 /// Where the tree ends, kept inside the window.
@@ -135,7 +136,7 @@ pub fn Frame.split_x(f: Frame, w: i32) -> i32 {
 
 @c_fn("fx_window")
 pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
-    provide { std.Unsafe, Ui, Sys, Com, Paint } {
+    provide { std.Unsafe, Ui, Sys, Com, Paint, Smooth } {
         let state = Ui.get_long(h, -21).to_u64()
         if state == 0 { return Ui.default(h, m, w, l) }
         let f = std.hot.try_with_box<Frame, Frame>(state) { f => f } ?? Frame {}
@@ -144,14 +145,56 @@ pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
             WM_NOTIFY => return on_notify(f, l.to_u64())
             WM_SIZE => {
                 f.lay_out((l & 0xFFFF).to_i32(), ((l >> 16) & 0xFFFF).to_i32())
+                note(f, Event { what: .Resized })
+                return 0
+            }
+            WM_PAINT => {
+                paint_window(f, h)
+                return 0
+            }
+            WM_ERASEBKGND => return 1
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let foot = m == WM_CTLCOLORSTATIC
+                let _ = Paint.text_color(w, if foot { f.look.dim } else { f.look.ink })
+                let _ = Paint.back_color(w, if foot { f.look.bar } else { f.look.field })
+                return (if foot { f.bar_brush } else { f.field_brush }).to_i64()
+            }
+            WM_NCCALCSIZE => {
+                if w == 1 { return cover_title(f, l) }
+            }
+            WM_NCHITTEST => return hit_test(f, w, l)
+            WM_NCMOUSEMOVE => {
+                f.touch(if w == 9 { SPOT_LARGEST } else { 0 }, f.pressed_spot())
+                follow_mouse(f, true)
+            }
+            WM_NCMOUSELEAVE => f.touch(0, 0)
+            WM_NCLBUTTONDOWN => {
+                if w == 9 {
+                    f.touch(SPOT_LARGEST, SPOT_LARGEST)
+                    return 0
+                }
+            }
+            WM_NCLBUTTONUP => {
+                if w == 9 {
+                    if f.pressed_spot() == SPOT_LARGEST { note(f, Event { what: .Pressed, a: SPOT_LARGEST }) }
+                    f.touch(0, 0)
+                    return 0
+                }
+            }
+            WM_GETMINMAXINFO => {
+                // The smallest size, two numbers at 24.
+                let small = std.ffi.MutPtr.from_raw<Point>(l.to_u64() + 24)
+                small.write(Point { x: f.px(620), y: f.px(360) })
                 return 0
             }
             WM_COMMAND => {
                 let from = l.to_u64()
                 let code = (w >> 16).to_u32()
                 if from == f.search && code == EN_CHANGE { note(f, Event { what: .SearchTyped }) }
-                if from == f.scope && code == CBN_SELCHANGE { note(f, Event { what: .ScopePicked }) }
-                if from == f.tools { note(f, Event { what: .Tool, a: (w & 0xFFFF).to_i64() }) }
+                if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                    f.redraw_bar()
+                    if from == f.address && code == EN_KILLFOCUS { note(f, Event { what: .AddressLeft }) }
+                }
                 return 0
             }
             WM_CONTEXTMENU => {
@@ -160,16 +203,41 @@ pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 return 0
             }
             WM_SETCURSOR => {
-                if w == h && (l & 0xFFFF) == 1 && over_split(f) {
-                    let _ = Ui.set_cursor(Ui.load_cursor(0, 32644))
-                    return 1
+                if w == h && (l & 0xFFFF) == 1 {
+                    if over_split(f) {
+                        let _ = Ui.set_cursor(Ui.load_cursor(0, 32644))
+                        return 1
+                    }
+                    let p = Point {}
+                    let _ = Ui.cursor_at(mut p)
+                    let _ = Ui.to_client(h, mut p)
+                    let on = f.spot_at(p.x, p.y)
+                    if on == SPOT_PATH || on == SPOT_SEARCH {
+                        let _ = Ui.set_cursor(Ui.load_cursor(0, 32513))
+                        return 1
+                    }
                 }
             }
-            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
-                note(f, Event { what: .SplitMoved, a: m.to_i64(), b: l.to_i16().to_i64() })
+            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                on_mouse(f, m, l.to_i16().to_i32(), (l >> 16).to_i16().to_i32())
                 return 0
             }
-            WM_ACTIVATE => note(f, Event { what: .Activated, a: (w & 0xFFFF).to_i64() })
+            WM_MOUSELEAVE => {
+                f.touch(0, 0)
+                return 0
+            }
+            WM_SETFOCUS => {
+                // The window itself has nothing to type in.
+                let _ = Ui.set_focus(f.list)
+                return 0
+            }
+            WM_ACTIVATE => {
+                let on = (w & 0xFFFF) != 0
+                let _ = std.hot.try_with_box_mut<Bar, ()>(f.bar) { mut b => b.active = on }
+                f.redraw_bar()
+                note(f, Event { what: .Activated, a: (w & 0xFFFF).to_i64(), b: Ui.focus().to_i64() })
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => note(f, Event { what: .LookChanged })
             WM_DPICHANGED => {
                 let r = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
                 let dpi = (w & 0xFFFF).to_i32()
@@ -198,15 +266,89 @@ pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
     }
 }
 
+/// How far a maximized window reaches past the screen on each side.
+priv fn frame_edge(f: Frame) -> i32 needs { Ui } {
+    // SM_CYSIZEFRAME + SM_CXPADDEDBORDER
+    Ui.metric_for(33, f.dpi.to_u32()) + Ui.metric_for(92, f.dpi.to_u32())
+}
+
+/// Gives the window's own area the place of the title bar. The other three sides stay as they are,
+/// with their shadow and the edges to pull at.
+priv fn cover_title(f: Frame, l: i64) -> i64 needs { std.Unsafe, Ui } {
+    let at = std.ffi.MutPtr.from_raw<Rect>(l.to_u64())
+    let before = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
+    let _ = Ui.default(f.top, WM_NCCALCSIZE, 1, l)
+    let now = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
+    now.top = before.top + if Ui.is_zoomed(f.top) != 0 { frame_edge(f) } else { 0 }
+    at.write(now)
+    0
+}
+
+/// Tells Windows what part of a window the mouse is on, so that it moves and sizes it as usual.
+priv fn hit_test(f: Frame, w: u64, l: i64) -> i64 needs { Ui } {
+    let usual = Ui.default(f.top, WM_NCHITTEST, w, l)
+    // HTCLIENT
+    if usual != 1 { return usual }
+    let p = Point { x: l.to_i16().to_i32(), y: (l >> 16).to_i16().to_i32() }
+    let _ = Ui.to_client(f.top, mut p)
+    if p.y >= f.px(STRIP) { return 1 }
+    let on = f.spot_at(p.x, p.y)
+    if Ui.is_zoomed(f.top) == 0 && p.y < f.px(5) && (on < SPOT_SMALLEST || on > SPOT_CLOSE || p.y < 2) {
+        // HTTOPLEFT, HTTOPRIGHT, HTTOP
+        let r = Rect {}
+        let _ = Ui.client_rect(f.top, mut r)
+        return if p.x < f.px(8) { 13 } else if p.x > r.right - f.px(8) { 14 } else { 12 }
+    }
+    // HTMAXBUTTON, where newer versions of Windows show places for the window; HTCAPTION
+    if on == SPOT_LARGEST { 9 } else if on != 0 { 1 } else { 2 }
+}
+
+/// Asks to be told when the mouse leaves.
+priv fn follow_mouse(f: Frame, outside: bool) needs { Ui } {
+    // TME_LEAVE, TME_NONCLIENT
+    let _ = Ui.track_mouse(MouseTrack { flags: if outside { 0x12 } else { 2 }, hwnd: f.top })
+}
+
+priv fn on_mouse(f: Frame, m: u32, x: i32, y: i32) needs { Ui } {
+    let on = if y < f.bar_height() { f.spot_at(x, y) } else { 0 }
+    let down = f.pressed_spot()
+    match m {
+        WM_MOUSEMOVE => {
+            f.touch(if down != 0 && down != on { 0 } else { on }, down)
+            follow_mouse(f, false)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if on == 0 && y >= f.bar_height() {
+                note(f, Event { what: .SplitMoved, a: WM_LBUTTONDOWN.to_i64(), b: x.to_i64() })
+                return
+            }
+            f.touch(on, on)
+            // Tabs and boxes answer at once, buttons when they are let go of.
+            if on >= SPOT_TAB && on < SPOT_TAB_CLOSE || on == SPOT_PATH || on == SPOT_SEARCH {
+                note(f, Event { what: .Pressed, a: on })
+                f.touch(on, 0)
+            }
+            return
+        }
+        WM_LBUTTONUP => {
+            if down != 0 && down == on { note(f, Event { what: .Pressed, a: on }) }
+            f.touch(on, 0)
+        }
+        WM_MBUTTONUP => if on >= SPOT_TAB && on < SPOT_CRUMB { note(f, Event { what: .Pressed, a: on, b: 1 }) }
+        _ => {}
+    }
+    if m == WM_MOUSEMOVE || m == WM_LBUTTONUP { note(f, Event { what: .SplitMoved, a: m.to_i64(), b: x.to_i64() }) }
+}
+
 /// Whether the mouse is between the tree and the list.
 priv fn over_split(f: Frame) -> bool needs { Ui } {
     let p = Point {}
     let r = Rect {}
     if Ui.cursor_at(mut p) == 0 || Ui.window_rect(f.tree, mut r) == 0 { return false }
-    p.y >= r.top && p.y < r.bottom
+    p.y >= r.top && p.y < r.bottom && p.x >= r.right - 2 && p.x < r.right + f.px(8)
 }
 
-priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys, Paint } {
+priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys, Paint, Smooth } {
     let n = std.ffi.Ptr.from_raw<Notice>(at).read()
     if n.from == f.list {
         match n.code {
@@ -241,8 +383,8 @@ priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys, Paint }
         }
         return 0
     }
-    if n.from == f.tabs && n.code == TCN_SELCHANGE { note(f, Event { what: .TabPicked }) }
     if n.from == f.tree {
+        if n.code == NM_CUSTOMDRAW { return draw_branch(f, std.ffi.Ptr.from_raw<DrawNotice>(at).read()) }
         if n.code == TVN_SELCHANGEDW {
             let t = std.ffi.Ptr.from_raw<TreeNotice>(at).read()
             // Only when a person did it: 1 is the mouse, 2 the keyboard.
@@ -253,17 +395,11 @@ priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys, Paint }
             if t.action == 2 { note(f, Event { what: .BranchOpened, a: t.new.param }) }
         }
     }
-    if n.code == TBN_GETINFOTIPW {
-        let t = std.ffi.Ptr.from_raw<ToolTip>(at).read()
-        let words: str = match t.item.to_i64() {
-            TOOL_BACK => "Back (Alt+Left)"
-            TOOL_FORWARD => "Forward (Alt+Right)"
-            TOOL_UP => "Up one folder (Alt+Up)"
-            TOOL_REFRESH => "Refresh (F5)"
-            _ => ""
-        }
-        let units = winapi.wide(words)
-        if units.len() <= t.text_max.to_u64() { Sys.copy_out(t.text, units, units.len() * 2) }
+    if n.from == f.tip && n.code == TTN_GETDISPINFOW {
+        let on = std.hot.try_with_box<Bar, i64>(f.bar) { b => b.hot } ?? 0
+        // The text goes in a place for 80 letters at 32.
+        let units = winapi.wide(spot_tip(on))
+        Sys.copy_out(at + 32, units, units.len() * 2)
     }
     0
 }
@@ -328,62 +464,93 @@ priv fn child(f: Frame, class: str, style: u32, ex: u32, id: u64) -> u64 needs {
 }
 
 /// Makes the window and everything in it. It stays hidden. Returns the shared state's handle.
-pub fn make_window(mut f: Frame) -> u64 needs { std.Unsafe, Ui, Sys } {
+pub fn make_window(mut f: Frame) -> u64 needs { std.Unsafe, Ui, Sys, Paint, Smooth } {
     let name = pin(winapi.wide("FastExplorer"))
     let instance = Ui.module(0)
+    // CS_DBLCLKS
     let _ = Ui.register(WndClass {
-        proc: Ui.window_callback(), instance, cursor: Ui.load_cursor(0, 32512), brush: 6, name
+        style: 8, proc: Ui.window_callback(), instance, cursor: Ui.load_cursor(0, 32512), brush: 0, name
         // The program's own, see `package.blood`.
         icon: Ui.load_icon(instance, 1)
     })
+    f.parts = DarkParts.find()
+    f.look = Palette.read()
+    start_smooth()
     // CW_USEDEFAULT for the position
     f.top = Ui.create(0, winapi.wide("FastExplorer"), winapi.wide("Fast Explorer"), WS_TOP, -2147483648, 0, 100, 100, 0, 0, instance, 0)
     f.dpi = Ui.dpi(f.top).to_i32()
     f.make_fonts()
 
-    // TCS_FOCUSNEVER
-    f.tabs = child(f, "SysTabControl32", 0x8000, 0, 10)
-    // TBSTYLE_FLAT | TBSTYLE_TOOLTIPS | CCS_NODIVIDER | CCS_NORESIZE | CCS_NOPARENTALIGN
-    f.tools = child(f, "ToolbarWindow32", 0x94C, 0, 11)
-    // ES_AUTOHSCROLL
-    f.address = child(f, "Edit", WS_BORDER | WS_TABSTOP | 0x80, 0, 12)
-    f.search = child(f, "Edit", WS_BORDER | WS_TABSTOP | 0x80, 0, 13)
-    // CBS_DROPDOWNLIST
-    f.scope = child(f, "ComboBox", WS_VSCROLL | WS_TABSTOP | 0x3, 0, 14)
-    // TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL
-    f.tree = child(f, "SysTreeView32", WS_TABSTOP | 0x9021, 0, 15)
+    // ES_AUTOHSCROLL. The path is only typed in when it is clicked, so its box starts out hidden.
+    f.address = child(f, "Edit", WS_TABSTOP | 0x80, 0, 12)
+    let _ = Ui.show(f.address, 0)
+    f.search = child(f, "Edit", WS_TABSTOP | 0x80, 0, 13)
+    // TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL | TVS_TRACKSELECT
+    f.tree = child(f, "SysTreeView32", WS_TABSTOP | 0x9221, 0, 15)
     // LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_EDITLABELS | LVS_OWNERDATA
     f.list = child(f, "SysListView32", WS_TABSTOP | 0x1249, 0, 16)
-    // SBARS_SIZEGRIP
-    f.status = child(f, "msctls_statusbar32", 0x100, 0, 17)
+    // SS_LEFTNOWORDWRAP or SS_RIGHT, SS_CENTERIMAGE | SS_NOPREFIX
+    f.status = child(f, "Static", 0x28C, 0, 17)
+    f.note = child(f, "Static", 0x282, 0, 18)
 
-    let _ = Ui.set_theme(f.tree, winapi.wide("Explorer"), 0)
-    let _ = Ui.set_theme(f.list, winapi.wide("Explorer"), 0)
     // LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP
     let _ = Ui.send(f.list, LVM_SETEXTENDEDSTYLE, 0, 0x1_4030)
     let _ = Ui.send(f.list, LVM_SETCALLBACKMASK, (LVIS_CUT | LVIS_OVERLAY).to_u64(), 0)
-    // TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL
-    let _ = Ui.send(f.tree, TVM_SETEXTENDEDSTYLE, 0x64, 0x64)
+    // TVS_EX_DOUBLEBUFFER | TVS_EX_AUTOHSCROLL
+    let _ = Ui.send(f.tree, TVM_SETEXTENDEDSTYLE, 0x24, 0x24)
     let _ = Ui.send_text(f.search, EM_SETCUEBANNER, 1, winapi.wide("Search"))
-    for t in ["All drives", "This folder", "Inside files"] { let _ = Ui.send_text(f.scope, CB_ADDSTRING, 0, winapi.wide(t)) }
-    let _ = Ui.send(f.scope, CB_SETCURSEL, 0, 0)
     // SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON
     let _ = Ui.auto_complete(f.address, 0x1000_0020)
-
-    let _ = Ui.send(f.tools, TB_BUTTONSTRUCTSIZE, 32, 0)
-    let _ = Ui.send(f.tools, TB_SETBITMAPSIZE, 0, 0)
+    f.head = Ui.send(f.list, LVM_GETHEADER, 0, 0).to_u64()
+    f.make_tip()
+    f.wear_look()
     f.set_fonts()
-    for b in [(TOOL_BACK, "\u{E72B}"), (TOOL_FORWARD, "\u{E72A}"), (TOOL_UP, "\u{E74A}"), (TOOL_REFRESH, "\u{E72C}")] {
-        let _ = Ui.send_button(f.tools, TB_ADDBUTTONSW, 1, ToolButton { command: b.0.to_i32(), text: pin(winapi.wide(b.1)) })
-    }
     f.scale_controls()
 
+    // GWLP_WNDPROC. Last, as `head_callback` drops every message until it finds the shared state.
+    f.old_head = Ui.set_callback(f.head, -4, Ui.head_callback())
+    f.old_list = Ui.set_callback(f.list, -4, Ui.head_callback())
     let state = std.hot.box_new<Frame>(f)
     let _ = Ui.set_long(f.top, -21, state.to_i64())
+    // SWP_FRAMECHANGED and nothing else: now the title bar can go.
+    let _ = Ui.place(f.top, 0, 0, 0, 0, 0, 0x37)
     state
 }
 
-/// The message font of this PC, and the font with the toolbar's symbols.
+/// The small window that says what a button does.
+priv fn Frame.make_tip(mut f: Frame) needs { Ui } {
+    // WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, WS_EX_TOPMOST
+    f.tip = Ui.create(8, winapi.wide("tooltips_class32"), winapi.wide(""), 0x8000_0003, 0, 0, 0, 0, f.top, 0, Ui.module(0), 0)
+    // TTM_ADDTOOLW with TTF_SUBCLASS, and the text asked for when it is needed
+    let _ = Ui.send_tool(f.tip, 0x432, 0, TipTool { flags: 0x10, hwnd: f.top })
+}
+
+/// Moves the place the small window belongs to. Windows then waits a moment and shows it.
+pub fn Frame.aim_tip(f: Frame, r: Rect) needs { Ui } {
+    // TTM_POP, TTM_NEWTOOLRECTW
+    let _ = Ui.send(f.tip, 0x41C, 0, 0)
+    let _ = Ui.send_tool(f.tip, 0x434, 0, TipTool { flags: 0x10, hwnd: f.top, r })
+}
+
+/// Gives every control the colours in `look`.
+pub fn Frame.wear_look(mut f: Frame) needs { Ui, Paint } {
+    let p = f.look
+    f.parts.wear(p.dark)
+    dress_frame(f.top, p.dark)
+    for h in [f.top, f.list, f.tree, f.tip, f.address, f.search] { f.parts.dress(h, p.dark) }
+    for old in [f.field_brush, f.bar_brush] { if old != 0 { let _ = Paint.drop_object(old) } }
+    f.field_brush = Paint.brush(p.field)
+    f.bar_brush = Paint.brush(p.bar)
+    // LVM_SETBKCOLOR, LVM_SETTEXTCOLOR, LVM_SETTEXTBKCOLOR
+    let _ = Ui.send(f.list, 0x1001, 0, p.paper.to_i64())
+    let _ = Ui.send(f.list, 0x1024, 0, p.ink.to_i64())
+    let _ = Ui.send(f.list, 0x1026, 0, p.paper.to_i64())
+    // TVM_SETBKCOLOR, TVM_SETTEXTCOLOR
+    let _ = Ui.send(f.tree, 0x111D, 0, p.side.to_i64())
+    let _ = Ui.send(f.tree, 0x111E, 0, p.ink.to_i64())
+}
+
+/// The message font of this PC, and fonts with the symbols, in the sizes that are used.
 priv fn Frame.make_fonts(mut f: Frame) needs { Ui } {
     let metrics: Vec<u8> = Vec.filled(504, 0)
     std.bytes.store_u32_le_slice(mut metrics, 0, 504)
@@ -391,31 +558,42 @@ priv fn Frame.make_fonts(mut f: Frame) needs { Ui } {
     let _ = Ui.system_info(0x29, 504, mut metrics, 0, f.dpi.to_u32())
     let font: Vec<u8> = metrics.view_of()[408..500].to_vec()
     f.font = Ui.font_from(font)
+    std.bytes.store_u32_le_slice(mut font, 0, (-f.px(22)).to_u32())
+    f.big_font = Ui.font_from(font)
     let name = winapi.wide("Segoe MDL2 Assets")
     for i in 0..32u64 { std.bytes.store_u16_le_slice(mut font, 28 + i * 2, if i < name.len() { name[i] } else { 0 }) }
-    std.bytes.store_u32_le_slice(mut font, 0, (-f.px(15)).to_u32())
-    f.glyphs = Ui.font_from(font)
+    // ANTIALIASED_QUALITY: the symbols would get coloured edges otherwise.
+    font[26] = 4
+    f.glyphs = glyph_font(mut font, f.px(16))
+    f.small_glyphs = glyph_font(mut font, f.px(11))
+    f.tiny_glyphs = glyph_font(mut font, f.px(8))
+    f.big_glyphs = glyph_font(mut font, f.px(34))
+}
+
+priv fn glyph_font(mut font: Vec<u8>, size: i32) -> u64 needs { Ui } {
+    std.bytes.store_u32_le_slice(mut font, 0, (-size).to_u32())
+    Ui.font_from(font)
 }
 
 priv fn Frame.set_fonts(f: Frame) needs { Ui } {
-    for h in [f.tabs, f.address, f.search, f.scope, f.tree, f.list, f.status] { let _ = Ui.send(h, WM_SETFONT, f.font, 1) }
-    let _ = Ui.send(f.tools, WM_SETFONT, f.glyphs, 1)
+    for h in [f.address, f.search, f.tree, f.list, f.status, f.note, f.tip] { let _ = Ui.send(h, WM_SETFONT, f.font, 1) }
 }
 
+pub const ROW: i32 = 26
+
 priv fn Frame.scale_controls(f: Frame) needs { Ui } {
-    let _ = Ui.send(f.tools, TB_SETBUTTONSIZE, 0, ((f.px(28) << 16) | f.px(30)).to_i64())
-    let margin = f.px(5)
-    for h in [f.address, f.search] { let _ = Ui.send(h, EM_SETMARGINS, 3, ((margin << 16) | margin).to_i64()) }
-    let _ = Ui.send(f.tree, TVM_SETITEMHEIGHT, f.px(23).to_u64(), 0)
-    let _ = Ui.send(f.tabs, TCM_SETPADDING, 0, ((f.px(4) << 16) | f.px(12)).to_i64())
+    let _ = Ui.send(f.tree, TVM_SETITEMHEIGHT, f.px(28).to_u64(), 0)
+    // TVM_SETINDENT
+    let _ = Ui.send(f.tree, 0x1107, f.px(16).to_u64(), 0)
+    // TVM_SETBORDER with TVSBF_XBORDER
+    let _ = Ui.send(f.tree, 0x1123, 1, f.px(9).to_i64())
 }
 
 /// Uses new fonts and sizes after the window moved to a screen with another scale.
 pub fn Frame.rescale(mut f: Frame) needs { Ui } {
-    let old = (f.font, f.glyphs)
+    let old = [f.font, f.big_font, f.glyphs, f.small_glyphs, f.tiny_glyphs, f.big_glyphs]
     f.make_fonts()
     f.set_fonts()
     f.scale_controls()
-    let _ = Ui.delete_object(old.0)
-    let _ = Ui.delete_object(old.1)
+    for o in old { let _ = Ui.delete_object(o) }
 }

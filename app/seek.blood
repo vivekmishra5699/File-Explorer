@@ -252,11 +252,15 @@ pub fn App.plan_seek(mut a: App, text: str, path: Vec<u8>, inside: bool) needs {
     a.seek.begun = now
     a.names.asked = .None
     a.names.disturbed = false
+    let scope = a.scope
     std.hot.with_box_mut<View, ()>(a.f.view) { mut v =>
         v.searching = true
         v.seeking = true
         v.found = []
         v.hits = model.Listing.of(.Results, path)
+        v.waiting = true
+        v.scope = scope
+        v.words = if inside { [] } else { [t.needle.clone() for t in index.Query.parse(text).terms] }
     }
     a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
     a.recount(.Found)
@@ -302,6 +306,8 @@ pub fn App.sought(mut a: App, serial: u64, got: Progress, done: bool) needs { Ui
     }
     if done {
         a.seek.running = false
+        std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.waiting = false }
+        if a.row_count() == 0 { let _ = Ui.invalidate(a.f.list, 0, 0) }
         if a.names.order is .Some(_) { a.sort_hits() }
     }
     a.show_status()
@@ -377,9 +383,9 @@ pub fn App.show_sought(a: App, count: u64) needs { Ui, Sys } {
     let what = "${count_text(count)} ${if count == 1 { "result" } else { "results" }}"
     let files = "${count_text(a.seek.looked)} ${if a.seek.looked == 1 { "file" } else { "files" }}"
     let text = if a.seek.running {
-        if a.seek.inside { "  Searching inside files...     $what so far     $files read" } else { "  Searching folders...     $what so far     $files looked at" }
+        if a.seek.inside { "Searching inside files...     $what so far     $files read" } else { "Searching folders...     $what so far     $files looked at" }
     } else {
-        "  $what in $files     ${a.seek.took_ms / 1000}.${a.seek.took_ms % 1000 / 100} seconds"
+        "$what in $files     ${a.seek.took_ms / 1000}.${a.seek.took_ms % 1000 / 100} seconds"
     }
     if a.seek.refused > 0 { text.push("     ${count_text(a.seek.refused)} couldn't be opened") }
     a.say(text)

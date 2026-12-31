@@ -155,8 +155,68 @@ priv fn App.show_menu(mut a: App, paths: Vec<Vec<u8>>, at: Point, in_list: bool)
     let _ = Ui.destroy_menu(menu)
 }
 
+const MORE_UNDO: u32 = 1
+const MORE_ALL: u32 = 2
+const MORE_HIDDEN: u32 = 3
+const MORE_TERMINAL: u32 = 4
+const MORE_PROPERTIES: u32 = 5
+/// Followed by the number of the look.
+const MORE_LOOK: u32 = 10
+
+/// The menu of the button with the three dots.
+pub fn App.show_more(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint } {
+    let menu = Ui.create_menu()
+    let looks = Ui.create_menu()
+    let look = user_number(OWN_KEY, "Look", LOOK_WINDOWS)
+    let names: [str; 3] = ["Same as Windows", "Light", "Dark"]
+    for i in 0..3u32 { let _ = Ui.insert_menu(looks, i, 0x400 | (if i == look { 8 } else { 0 }), (MORE_LOOK + i).to_u64(), winapi.wide(names[i.to_u64()])) }
+    let here = a.tabs[a.now].path.clone()
+    // MF_GRAYED, MF_CHECKED, MF_SEPARATOR
+    let items: Vec<(u32, u32, str)> = [
+        (MORE_UNDO, if a.undos.len() > 0 { 0 } else { 1 }, "Undo\tCtrl+Z")
+        (MORE_ALL, if a.row_count() > 0 { 0 } else { 1 }, "Select all\tCtrl+A")
+        (0, 0x800, "")
+        (MORE_HIDDEN, if a.hidden { 8 } else { 0 }, "Show hidden files\tCtrl+H")
+        // MF_POPUP
+        (0, 0x10, "Look")
+        (0, 0x800, "")
+        (MORE_TERMINAL, if here.len() > 0 { 0 } else { 1 }, "Open a command line here")
+        (MORE_PROPERTIES, if here.len() > 0 { 0 } else { 1 }, "Properties of this folder")
+    ]
+    for i in 0..items.len() { let _ = Ui.insert_menu(menu, i.to_u32(), 0x400 | items[i].1, if items[i].1 == 0x10 { looks } else { items[i].0.to_u64() }, winapi.wide(items[i].2)) }
+    let r = std.hot.with_box<Bar, Rect>(a.f.bar) { b => b.spot(SPOT_MORE) }
+    let at = Point { x: r.left, y: r.bottom + a.f.px(2) }
+    let _ = Ui.to_screen(a.f.top, mut at)
+    // TPM_RETURNCMD
+    let picked = Ui.track_menu(menu, 0x100, at.x, at.y, a.f.top, 0)
+    let _ = Ui.destroy_menu(menu)
+    match picked {
+        MORE_UNDO => a.undo()
+        MORE_ALL => {
+            a.set_row_state(-1, LVIS_SELECTED, LVIS_SELECTED)
+            a.focus_list()
+        }
+        MORE_HIDDEN => {
+            a.hidden = !a.hidden
+            a.refresh()
+        }
+        MORE_TERMINAL => {
+            // The whole path, so that a "cmd.exe" in the folder on screen isn't started instead.
+            let room: Vec<u16> = Vec.filled(300, 0)
+            let _ = Sys.expand(winapi.wide(r"%SystemRoot%\System32\cmd.exe"), mut room, 300)
+            a.open_path(narrow_name(room), here)
+        }
+        MORE_PROPERTIES => a.run_verb([], "properties")
+        MORE_LOOK | 11 | 12 => {
+            keep_number("Look", picked - MORE_LOOK)
+            a.change_look()
+        }
+        _ => {}
+    }
+}
+
 /// Whether the clipboard holds files, or things that can become files.
-priv fn can_paste() -> bool needs { Ui } {
+pub fn can_paste() -> bool needs { Ui } {
     Ui.has_clipboard(15) != 0 || Ui.has_clipboard(Ui.clipboard_format(winapi.wide("FileGroupDescriptorW"))) != 0
 }
 

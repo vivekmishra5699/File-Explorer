@@ -132,3 +132,30 @@ pub fn cmp_natural(a: [u8], b: [u8]) -> Ordering {
     if left != right { return if left < right { .Less } else { .Greater } }
     cmp_folded(a, b)
 }
+
+/// Where `words`, in lower case, are in a name: from and to, in order and without overlaps.
+pub fn marks_of(name: [u8], words: Vec<Vec<u8>>) -> Vec<(u64, u64)> {
+    let low = fold_ascii(name)
+    let marked: Vec<bool> = Vec.filled(low.len(), false)
+    for w in words {
+        if w.len() == 0 || w.len() > low.len() { continue }
+        let i: u64 = 0
+        while i + w.len() <= low.len() {
+            if low[i..i + w.len()] == w.view_of() {
+                for j in i..i + w.len() { marked[j] = true }
+                // Only the first place: a short word can be in a name many times.
+                break
+            }
+            i += 1
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < marked.len() {
+        let from = i
+        while i < marked.len() && marked[i] { i += 1 }
+        if i > from { out.push((from, i)) }
+        i += 1
+    }
+    out
+}

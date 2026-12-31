@@ -35,9 +35,9 @@ pub fn App.time_start(mut a: App) -> bool needs { Ui, Sys } {
 }
 
 /// Types words into the search box, one key at a time, and closes the window.
-pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.sys.Fs, std.tasks.Tasks } {
+pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.sys.Fs, std.tasks.Tasks } {
     let .Some(t) = a.timing.clone() else { return }
-    let _ = Ui.send(a.f.scope, CB_SETCURSEL, SCOPE_ALL.to_u64(), 0)
+    a.set_scope(SCOPE_ALL)
     // In front of everything, as drawing is skipped when the window is covered.
     let _ = Ui.place(a.f.top, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0x13)
     let all: Vec<u64> = []
@@ -64,7 +64,7 @@ pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel,
     for x in all { if x < 16_000 { under += 1 } }
     // The first letter typed after "This folder" was chosen, in a large folder.
     let inside = ""
-    let _ = Ui.send(a.f.scope, CB_SETCURSEL, SCOPE_FOLDER.to_u64(), 0)
+    a.set_scope(SCOPE_FOLDER)
     a.names.next_scope = 0
     a.follow_names()
     for word in ["e", "in", "report"] {
@@ -88,7 +88,7 @@ pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel,
 priv fn ms(us: u64) -> str { "${us / 1000}.${us % 1000 / 100} ms" }
 
 /// One key into the search box, up to the end of drawing, in microseconds.
-priv fn App.time_key(mut a: App, key: u64) -> u64 needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
+priv fn App.time_key(mut a: App, key: u64) -> u64 needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks } {
     let begun = std.perf.now_ns()
     let _ = Ui.send(a.f.search, 0x102, key, 1)
     a.settle()

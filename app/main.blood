@@ -7,11 +7,11 @@ const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
 /// The start of the window's life, in order: controls, tree, first folder, then messages.
 pub fn main() needs { std.sys.Env, std.sys.Fs } {
     let options = read_options(std.os.args())
-    provide { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.PoolTasks } {
+    provide { std.Unsafe, Ui, Sys, Com, Paint, Smooth, winapi.Kernel, std.tasks.PoolTasks } {
         let _ = Sys.ole_start(0)
         let controls = modern_controls()
         let f = Frame {
-            view: std.hot.box_new<View>(View.new()), inbox: std.hot.box_new<Inbox>(Inbox {})
+            view: std.hot.box_new<View>(View.new()), inbox: std.hot.box_new<Inbox>(Inbox {}), bar: std.hot.box_new<Bar>(Bar {})
             map: share_map(std.ReadMap.empty())
         }
         let state = make_window(mut f)
@@ -21,7 +21,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs } {
         use_icons(mut a)
         a.f.ready_paint(controls)
         a.share_frame()
-        let _ = Ui.place(f.top, 0, 0, 0, f.px(1100), f.px(680), 0x16)
+        let _ = Ui.place(f.top, 0, 0, 0, f.px(1180), f.px(740), 0x16)
         a.fill_tree()
         a.open_tab(options.folder, true)
         run(mut a)
@@ -65,13 +65,7 @@ priv fn read_settings(mut a: App) needs { Sys } {
     a.system = explorer_setting("ShowSuperHidden") == 1
 }
 
-priv fn explorer_setting(name: str) -> u32 needs { Sys } {
-    let out: u32 = 0
-    let len: u32 = 4
-    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD
-    let _ = Sys.registry_number(0xFFFF_FFFF_8000_0001, winapi.wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), winapi.wide(name), 0x10, 0, mut out, mut len)
-    out
-}
+priv fn explorer_setting(name: str) -> u32 needs { Sys } { user_number(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", name, 0) }
 
 /// Gives the list and the tree the system's own icons.
 priv fn use_icons(mut a: App) needs { Ui, Sys } {
@@ -79,7 +73,8 @@ priv fn use_icons(mut a: App) needs { Ui, Sys } {
     let icons = Sys.file_look(winapi.wide("folder"), model.ATTR_FOLDER, mut info, 696, 0x4411)
     a.f.icons = icons
     a.f.icon_size = Ui.metric(49)
-    let _ = Ui.send(a.f.list, LVM_SETIMAGELIST, 1, icons.to_i64())
+    // SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES: the same icons, large
+    a.f.large_icons = Sys.file_look(winapi.wide("folder"), model.ATTR_FOLDER, mut info, 696, 0x4010)
     let _ = Ui.send(a.f.tree, TVM_SETIMAGELIST, 0, icons.to_i64())
     let (folder, folder_kind) = read_look(b"folder", model.ATTR_FOLDER, true)
     let (file, file_kind) = read_look(b"file", 0x80, true)
@@ -93,7 +88,7 @@ priv fn use_icons(mut a: App) needs { Ui, Sys } {
 }
 
 /// Runs the workers and the window until it is closed.
-priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
+priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
     let desk = Desk { hwnd: a.f.top }
     let folders: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let trees: std.sync.Channel<Job> = std.sync.Channel.new(0)
@@ -169,7 +164,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
 
 /// Waits for something to happen and hands one message to the window. Returns false when the
 /// window is gone.
-priv fn pump(mut a: App) -> bool needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
+priv fn pump(mut a: App) -> bool needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks } {
     if a.errands.len() > 0 { return true }
     let handles: Vec<u64> = if a.watch != 0 && a.stale_since == 0 { [a.watch] } else { [] }
     // QS_ALLINPUT, MWMO_INPUTAVAILABLE
