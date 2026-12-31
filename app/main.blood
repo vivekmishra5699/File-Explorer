@@ -1,0 +1,141 @@
+/// `fx [FOLDER]` opens the explorer window at a folder.
+namespace app
+
+/// The start of the window's life, in order: controls, tree, first folder, then messages.
+pub fn main() needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { std.Unsafe, Ui, Sys, winapi.Kernel, std.tasks.PoolTasks } {
+        let _ = Sys.ole_start(0)
+        modern_controls()
+        let f = Frame {
+            view: std.hot.box_new<View>(View.new()), inbox: std.hot.box_new<Inbox>(Inbox {})
+            map: share_map(std.ReadMap.empty())
+        }
+        let state = make_window(mut f)
+        let a = App { f, state }
+        read_settings(mut a)
+        use_icons(a)
+        let first: Vec<u8> = if args.len() > 0 { model.clean(model.bytes_of(args[0])) } else { [] }
+        let _ = Ui.place(f.top, 0, 0, 0, f.px(1100), f.px(680), 0x16)
+        a.fill_tree()
+        a.open_tab(first, true)
+        run(mut a)
+    }
+}
+
+/// Puts the mapped index where the window callback can reach it.
+priv fn share_map(move m: std.ReadMap) -> u64 {
+    match move std.hot.try_box_new<std.ReadMap>(move m) {
+        .Ok(handle) => handle
+        .Err(back) => {
+            let _ = try std.ReadMap.close(move back)
+            0
+        }
+    }
+}
+
+/// Follows the choices made in File Explorer about hidden files.
+priv fn read_settings(mut a: App) needs { Sys } {
+    a.hidden = explorer_setting("Hidden") == 1
+    a.system = explorer_setting("ShowSuperHidden") == 1
+}
+
+priv fn explorer_setting(name: str) -> u32 needs { Sys } {
+    let out: u32 = 0
+    let len: u32 = 4
+    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD
+    let _ = Sys.registry_number(0xFFFF_FFFF_8000_0001, winapi.wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), winapi.wide(name), 0x10, 0, mut out, mut len)
+    out
+}
+
+/// Gives the list and the tree the system's own icons.
+priv fn use_icons(a: App) needs { Ui, Sys } {
+    let info: Vec<u8> = Vec.filled(696, 0)
+    let icons = Sys.file_look(winapi.wide("folder"), model.ATTR_FOLDER, mut info, 696, 0x4411)
+    let _ = Ui.send(a.f.list, LVM_SETIMAGELIST, 1, icons.to_i64())
+    let _ = Ui.send(a.f.tree, TVM_SETIMAGELIST, 0, icons.to_i64())
+    let (folder, folder_kind) = read_look(b"folder", model.ATTR_FOLDER, true)
+    let (file, file_kind) = read_look(b"file", 0x80, true)
+    // IDO_SHGIOI_LINK
+    let arrow = Sys.overlay_of(0, 0x0FFF_FFFE)
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v =>
+        v.looks.insert([92], Look { icon: folder, kind: folder_kind.clone() })
+        v.looks.insert([], Look { icon: file, kind: file_kind.clone() })
+        v.link_overlay = if arrow > 0 { arrow.to_u32() << 8 } else { 0 }
+    }
+}
+
+/// Runs the workers and the window until it is closed.
+priv fn run(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let desk = Desk { hwnd: a.f.top }
+    let folders: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let trees: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let looks: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let shell: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    scope {
+        let w1 = fork { work(desk, folders, news) }
+        let w2 = fork { work(desk, trees, news) }
+        let w3 = fork { work(desk, looks, news) }
+        let w4 = fork { work(desk, shell, news) }
+        // SW_SHOWNORMAL
+        let _ = Ui.show(a.f.top, 1)
+        let open = true
+        while open {
+            open = pump(mut a)
+            while true {
+                match move news.try_recv() {
+                    .Ok(n) => a.hear(move n)
+                    .Err(_) => break
+                }
+            }
+            a.catch_up()
+            a.settle()
+            let errands = a.errands.clone()
+            a.errands.clear()
+            for e in errands {
+                match e.lane {
+                    .Folders => { let _ = folders.try_send(e.job.clone()) }
+                    .Trees => { let _ = trees.try_send(e.job.clone()) }
+                    .Looks => { let _ = looks.try_send(e.job.clone()) }
+                    .Shell => { let _ = shell.try_send(e.job.clone()) }
+                }
+            }
+        }
+        std.sync.Channel.close(folders)
+        std.sync.Channel.close(trees)
+        std.sync.Channel.close(looks)
+        std.sync.Channel.close(shell)
+        w1.join_ok()
+        w2.join_ok()
+        w3.join_ok()
+        w4.join_ok()
+    }
+    std.sync.Channel.release(move folders)
+    std.sync.Channel.release(move trees)
+    std.sync.Channel.release(move looks)
+    std.sync.Channel.release(move shell)
+    std.sync.Channel.release(move news)
+}
+
+/// Waits for something to happen and hands one message to the window. Returns false when the
+/// window is gone.
+priv fn pump(mut a: App) -> bool needs { Ui, Sys } {
+    if a.errands.len() > 0 { return true }
+    let handles: Vec<u64> = if a.watch != 0 && a.stale_since == 0 { [a.watch] } else { [] }
+    // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+    let woke = Ui.wait(handles.len().to_u32(), handles, a.sleep_ms(), 0x4FF, 4)
+    if handles.len() == 1 && woke == 0 { a.folder_changed() }
+    let m = Msg {}
+    // PM_REMOVE
+    while Ui.peek(mut m, 0, 0, 0, 1) != 0 {
+        if m.message == 0x12 { return false }
+        if !a.before(m) {
+            let _ = Ui.translate(m)
+            let _ = Ui.dispatch(m)
+        }
+        a.settle()
+        if a.errands.len() > 0 { return true }
+    }
+    true
+}

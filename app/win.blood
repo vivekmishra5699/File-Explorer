@@ -1,0 +1,532 @@
+/// The Windows calls the window needs. Struct layouts are the 64-bit ones, checked against the SDK.
+namespace app
+
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct WndClass {
+    size: u32 = 80
+    style: u32 = 0
+    proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    cls_extra: i32 = 0
+    wnd_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64
+    brush: u64
+    menu: u64 = 0
+    name: u64
+    icon_small: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Msg {
+    hwnd: u64 = 0
+    message: u32 = 0
+    pad0: u32 = 0
+    wparam: u64 = 0
+    lparam: i64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    pad1: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct ActCtx {
+    size: u32 = 56
+    flags: u32
+    source: u64
+    arch: u16 = 0
+    lang: u16 = 0
+    pad: u32 = 0
+    dir: u64 = 0
+    resource: u64
+    app: u64 = 0
+    module: u64 = 0
+}
+
+/// The start of every WM_NOTIFY message.
+@repr(C) @derive(Copy)
+pub struct Notice { from: u64, id: u64, code: u32, pad: u32 }
+
+/// `LVCOLUMNW`.
+@repr(C) @derive(Copy)
+pub struct ListColumn {
+    mask: u32
+    fmt: i32 = 0
+    cx: i32 = 0
+    pad: u32 = 0
+    text: u64 = 0
+    text_max: i32 = 0
+    sub: i32 = 0
+    image: i32 = 0
+    order: i32 = 0
+    cx_min: i32 = 0
+    cx_default: i32 = 0
+    cx_ideal: i32 = 0
+    pad2: u32 = 0
+}
+
+/// `LVITEMW`.
+@repr(C) @derive(Copy)
+pub struct ListItem {
+    mask: u32 = 0
+    item: i32 = 0
+    sub: i32 = 0
+    state: u32 = 0
+    state_mask: u32 = 0
+    pad: u32 = 0
+    text: u64 = 0
+    text_max: i32 = 0
+    image: i32 = 0
+    param: i64 = 0
+    indent: i32 = 0
+    group: i32 = 0
+    columns: u32 = 0
+    pad2: u32 = 0
+    columns_at: u64 = 0
+    formats_at: u64 = 0
+    group_index: i32 = 0
+    pad3: u32 = 0
+}
+
+/// The first part of `NMLVDISPINFOW`: the list asks for one cell.
+@repr(C) @derive(Copy)
+pub struct CellAsk {
+    notice: Notice
+    mask: u32
+    item: i32
+    sub: i32
+    state: u32
+    state_mask: u32
+    pad: u32
+    text: u64
+    text_max: i32
+    image: i32
+}
+
+/// The first part of `NMLISTVIEW` and `NMITEMACTIVATE`.
+@repr(C) @derive(Copy)
+pub struct ListNotice { notice: Notice, item: i32, sub: i32, new_state: u32, old_state: u32, changed: u32, x: i32, y: i32, pad: u32 }
+
+/// `NMLVFINDITEMW`: the list asks for the row that starts with what was typed.
+@repr(C) @derive(Copy)
+pub struct ListFind { notice: Notice, start: i32, pad: u32, flags: u32, pad2: u32, text: u64 }
+
+/// `HDITEMW`.
+@repr(C) @derive(Copy)
+pub struct HeadItem {
+    mask: u32
+    cx: i32 = 0
+    text: u64 = 0
+    bitmap: u64 = 0
+    text_max: i32 = 0
+    fmt: i32 = 0
+    param: i64 = 0
+    image: i32 = 0
+    order: i32 = 0
+    kind: u32 = 0
+    pad: u32 = 0
+    filter: u64 = 0
+    state: u32 = 0
+    pad2: u32 = 0
+}
+
+/// `TCITEMW`.
+@repr(C) @derive(Copy)
+pub struct TabItem { mask: u32, state: u32 = 0, state_mask: u32 = 0, pad: u32 = 0, text: u64 = 0, text_max: i32 = 0, image: i32 = 0, param: i64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct TabHit { x: i32, y: i32, flags: u32 = 0 }
+
+/// `TBBUTTON`.
+@repr(C) @derive(Copy)
+pub struct ToolButton { image: i32 = -2, command: i32, state: u8 = 4, style: u8 = 0, pad0: u16 = 0, pad1: u32 = 0, data: u64 = 0, text: u64 }
+
+/// `NMTBGETINFOTIPW`.
+@repr(C) @derive(Copy)
+pub struct ToolTip { notice: Notice, text: u64, text_max: i32, item: i32, param: i64 }
+
+/// `TVITEMEXW`.
+@repr(C) @derive(Copy)
+pub struct TreeItem {
+    mask: u32 = 0
+    pad: u32 = 0
+    item: u64 = 0
+    state: u32 = 0
+    state_mask: u32 = 0
+    text: u64 = 0
+    text_max: i32 = 0
+    image: i32 = 0
+    selected_image: i32 = 0
+    children: i32 = 0
+    param: i64 = 0
+    integral: i32 = 0
+    state_ex: u32 = 0
+    hwnd: u64 = 0
+    expanded_image: i32 = 0
+    reserved: i32 = 0
+}
+
+/// `TVINSERTSTRUCTW`.
+@repr(C) @derive(Copy)
+pub struct TreeInsert { parent: u64, after: u64, item: TreeItem }
+
+/// The first part of `NMTREEVIEWW`.
+@repr(C) @derive(Copy)
+pub struct TreeNotice { notice: Notice, action: u32, pad: u32, old: TreeItem56, new: TreeItem56 }
+
+/// `TVITEMW`, the older and shorter tree item.
+@repr(C) @derive(Copy)
+pub struct TreeItem56 {
+    mask: u32
+    pad: u32
+    item: u64
+    state: u32
+    state_mask: u32
+    text: u64
+    text_max: i32
+    image: i32
+    selected_image: i32
+    children: i32
+    param: i64
+}
+
+@repr(C) @derive(Copy)
+pub struct TreeHit { x: i32, y: i32, flags: u32 = 0, pad: u32 = 0, item: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct SystemTime {
+    year: u16 = 0
+    month: u16 = 0
+    weekday: u16 = 0
+    day: u16 = 0
+    hour: u16 = 0
+    minute: u16 = 0
+    second: u16 = 0
+    ms: u16 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct FileTime { low: u32, high: u32 }
+
+/// `SHELLEXECUTEINFOW`.
+@repr(C) @derive(Copy)
+pub struct ShellRun {
+    size: u32 = 112
+    mask: u32
+    hwnd: u64
+    verb: u64 = 0
+    file: u64
+    parameters: u64 = 0
+    folder: u64 = 0
+    show: i32 = 1
+    pad: u32 = 0
+    instance: u64 = 0
+    id_list: u64 = 0
+    class_name: u64 = 0
+    class_key: u64 = 0
+    hot_key: u32 = 0
+    pad2: u32 = 0
+    icon: u64 = 0
+    process: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+/// Calls that belong to the thread with the window.
+@target(os: "windows")
+pub extern service Ui {
+    fn register(c: WndClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(h: u64) -> i32 = "DestroyWindow"
+    fn default(h: u64, m: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn show(h: u64, how: i32) -> i32 = "ShowWindow"
+    fn update(h: u64) -> i32 = "UpdateWindow"
+    fn invalidate(h: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn peek(mut m: Msg, h: u64, low: u32, high: u32, how: u32) -> i32 = "PeekMessageW"
+    fn translate(m: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
+    fn wait(count: u32, @ptr handles: [u64], ms: u32, wake: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn quit(code: i32) = "PostQuitMessage"
+    fn send(h: u64, m: u32, w: u64, l: i64) -> i64 = "SendMessageW"
+    fn send_text(h: u64, m: u32, w: u64, @ptr text: [u16]) -> i64 = "SendMessageW"
+    fn send_rect(h: u64, m: u32, w: u64, mut r: Rect) -> i64 = "SendMessageW"
+    fn send_column(h: u64, m: u32, w: u64, c: ListColumn) -> i64 = "SendMessageW"
+    fn send_item(h: u64, m: u32, w: u64, i: ListItem) -> i64 = "SendMessageW"
+    fn send_head(h: u64, m: u32, w: u64, mut i: HeadItem) -> i64 = "SendMessageW"
+    fn send_tab(h: u64, m: u32, w: u64, i: TabItem) -> i64 = "SendMessageW"
+    fn send_tab_hit(h: u64, m: u32, w: u64, mut i: TabHit) -> i64 = "SendMessageW"
+    fn send_button(h: u64, m: u32, w: u64, b: ToolButton) -> i64 = "SendMessageW"
+    fn send_insert(h: u64, m: u32, w: u64, i: TreeInsert) -> i64 = "SendMessageW"
+    fn send_tree(h: u64, m: u32, w: u64, mut i: TreeItem) -> i64 = "SendMessageW"
+    fn send_tree_hit(h: u64, m: u32, w: u64, mut i: TreeHit) -> i64 = "SendMessageW"
+    fn send_parts(h: u64, m: u32, w: u64, @ptr parts: [i32]) -> i64 = "SendMessageW"
+    fn move_window(h: u64, x: i32, y: i32, w: i32, hh: i32, repaint: i32) -> i32 = "MoveWindow"
+    fn place(h: u64, after: u64, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn window_rect(h: u64, mut r: Rect) -> i32 = "GetWindowRect"
+    fn to_client(h: u64, mut p: Point) -> i32 = "ScreenToClient"
+    fn to_screen(h: u64, mut p: Point) -> i32 = "ClientToScreen"
+    fn cursor_at(mut p: Point) -> i32 = "GetCursorPos"
+    fn load_cursor(instance: u64, id: u64) -> u64 = "LoadCursorW"
+    fn load_icon(instance: u64, id: u64) -> u64 = "LoadIconW"
+    fn set_cursor(c: u64) -> u64 = "SetCursor"
+    fn set_long(h: u64, at: i32, v: i64) -> i64 = "SetWindowLongPtrW"
+    fn get_long(h: u64, at: i32) -> i64 = "GetWindowLongPtrW"
+    fn set_focus(h: u64) -> u64 = "SetFocus"
+    fn focus() -> u64 = "GetFocus"
+    fn capture(h: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn key_state(key: i32) -> i16 = "GetKeyState"
+    fn is_minimized(h: u64) -> i32 = "IsIconic"
+    fn dpi(h: u64) -> u32 = "GetDpiForWindow"
+    fn set_dpi_aware(how: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn system_info(what: u32, n: u32, @ptr mut out: [u8], flags: u32, dpi: u32) -> i32 = "SystemParametersInfoForDpi"
+    fn set_text(h: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn get_text(h: u64, @ptr mut out: [u16], room: i32) -> i32 = "GetWindowTextW"
+    fn text_length(h: u64) -> i32 = "GetWindowTextLengthW"
+    fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
+    fn font_from(@ptr description: [u8]) -> u64 = "CreateFontIndirectW"
+    fn delete_object(h: u64) -> i32 = "DeleteObject"
+    fn set_theme(h: u64, @ptr name: [u16], ids: u64) -> i32 = "SetWindowTheme"
+    fn create_context(c: ActCtx) -> u64 = "CreateActCtxW"
+    fn activate(h: u64, mut cookie: u64) -> i32 = "ActivateActCtx"
+    fn load_library(@ptr name: [u16]) -> u64 = "LoadLibraryW"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn auto_complete(edit: u64, flags: u32) -> i32 = "SHAutoComplete"
+    fn next_change(h: u64) -> i32 = "FindNextChangeNotification"
+    fn close_change(h: u64) -> i32 = "FindCloseChangeNotification"
+    @c_symbol("fx_window") fn window_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+/// Calls any thread may make.
+@target(os: "windows")
+pub shareable extern service Sys {
+    fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    fn heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree"
+    fn copy_out(to: u64, @ptr from: [u16], n: u64) = "RtlMoveMemory"
+    fn copy_units(@ptr mut to: [u16], from: u64, n: u64) = "RtlMoveMemory"
+    fn wide_len(at: u64) -> i32 = "lstrlenW"
+    fn find_first(@ptr pattern: [u16], level: u32, @ptr mut data: [u8], search: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn watch_folder(@ptr path: [u16], deep: i32, what: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn free_space(@ptr path: [u16], mut mine: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn expand(@ptr from: [u16], @ptr mut to: [u16], room: u32) -> u32 = "ExpandEnvironmentStringsW"
+    fn to_system_time(t: FileTime, mut out: SystemTime) -> i32 = "FileTimeToSystemTime"
+    fn to_local_time(zone: u64, utc: SystemTime, mut out: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn date_text(locale: u64, flags: u32, t: SystemTime, format: u64, @ptr mut out: [u16], room: i32, calendar: u64) -> i32 = "GetDateFormatEx"
+    fn time_text(locale: u64, flags: u32, t: SystemTime, format: u64, @ptr mut out: [u16], room: i32) -> i32 = "GetTimeFormatEx"
+    fn number_text(locale: u64, flags: u32, @ptr value: [u16], format: u64, @ptr mut out: [u16], room: i32) -> i32 = "GetNumberFormatEx"
+    fn kb_text(bytes: i64, @ptr mut out: [u16], room: u32) -> u64 = "StrFormatKBSizeW"
+    fn size_text(bytes: i64, @ptr mut out: [u16], room: u32) -> u64 = "StrFormatByteSizeW"
+    fn error_text(flags: u32, source: u64, code: u32, language: u32, @ptr mut out: [u16], room: u32, more: u64) -> u32 = "FormatMessageW"
+    fn registry_number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut out: u32, mut len: u32) -> i32 = "RegGetValueW"
+    fn com_start(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn com_stop() = "CoUninitialize"
+    fn ole_start(reserved: u64) -> i32 = "OleInitialize"
+    fn com_free(at: u64) = "CoTaskMemFree"
+    fn com_create(cls: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn file_look(@ptr path: [u16], attrs: u32, @ptr mut out: [u8], size: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn id_look(id: u64, attrs: u32, @ptr mut out: [u8], size: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn parse_name(@ptr name: [u16], context: u64, mut id: u64, ask: u32, mut attrs: u32) -> i32 = "SHParseDisplayName"
+    fn overlay_of(path: u64, icon: i32) -> i32 = "SHGetIconOverlayIndexW"
+    fn known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
+    fn run(mut r: ShellRun) -> i32 = "ShellExecuteExW"
+}
+
+// ---- messages and styles ----
+
+pub const WM_DESTROY: u32 = 0x2
+pub const WM_SIZE: u32 = 0x5
+pub const WM_ACTIVATE: u32 = 0x6
+pub const WM_CLOSE: u32 = 0x10
+pub const WM_SETCURSOR: u32 = 0x20
+pub const WM_SETFONT: u32 = 0x30
+pub const WM_CONTEXTMENU: u32 = 0x7B
+pub const WM_NOTIFY: u32 = 0x4E
+pub const WM_KEYDOWN: u32 = 0x100
+pub const WM_CHAR: u32 = 0x102
+pub const WM_SYSKEYDOWN: u32 = 0x104
+pub const WM_COMMAND: u32 = 0x111
+pub const WM_MOUSEMOVE: u32 = 0x200
+pub const WM_LBUTTONDOWN: u32 = 0x201
+pub const WM_LBUTTONUP: u32 = 0x202
+pub const WM_MBUTTONUP: u32 = 0x208
+pub const WM_XBUTTONUP: u32 = 0x20C
+pub const WM_DPICHANGED: u32 = 0x2E0
+/// A worker has news.
+pub const WM_NEWS: u32 = 0x8001
+
+pub const WS_CHILD: u32 = 0x4000_0000
+pub const WS_VISIBLE: u32 = 0x1000_0000
+pub const WS_TABSTOP: u32 = 0x1_0000
+pub const WS_BORDER: u32 = 0x80_0000
+pub const WS_VSCROLL: u32 = 0x20_0000
+/// WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+pub const WS_TOP: u32 = 0x02CF_0000
+
+pub const LVM_SETIMAGELIST: u32 = 0x1003
+pub const LVM_SETCALLBACKMASK: u32 = 0x100B
+pub const LVM_GETNEXTITEM: u32 = 0x100C
+pub const LVM_GETITEMRECT: u32 = 0x100E
+pub const LVM_ENSUREVISIBLE: u32 = 0x1013
+pub const LVM_REDRAWITEMS: u32 = 0x1015
+pub const LVM_GETEDITCONTROL: u32 = 0x1018
+pub const LVM_DELETECOLUMN: u32 = 0x101C
+pub const LVM_GETCOLUMNWIDTH: u32 = 0x101D
+pub const LVM_SETCOLUMNWIDTH: u32 = 0x101E
+pub const LVM_GETHEADER: u32 = 0x101F
+pub const LVM_SCROLL: u32 = 0x1014
+pub const LVM_GETTOPINDEX: u32 = 0x1027
+pub const LVM_GETCOUNTPERPAGE: u32 = 0x1028
+pub const LVM_SETITEMSTATE: u32 = 0x102B
+pub const LVM_SETITEMCOUNT: u32 = 0x102F
+pub const LVM_GETSELECTEDCOUNT: u32 = 0x1032
+pub const LVM_SETEXTENDEDSTYLE: u32 = 0x1036
+pub const LVM_SETSELECTIONMARK: u32 = 0x1043
+pub const LVM_INSERTCOLUMNW: u32 = 0x1061
+pub const LVM_EDITLABELW: u32 = 0x1076
+
+pub const LVN_ITEMCHANGED: u32 = 0xFFFF_FF9B
+pub const LVN_COLUMNCLICK: u32 = 0xFFFF_FF94
+pub const LVN_ODSTATECHANGED: u32 = 0xFFFF_FF8D
+pub const LVN_ITEMACTIVATE: u32 = 0xFFFF_FF8E
+pub const LVN_BEGINLABELEDITW: u32 = 0xFFFF_FF51
+pub const LVN_ENDLABELEDITW: u32 = 0xFFFF_FF50
+pub const LVN_GETDISPINFOW: u32 = 0xFFFF_FF4F
+pub const LVN_ODFINDITEMW: u32 = 0xFFFF_FF4D
+pub const TCN_SELCHANGE: u32 = 0xFFFF_FDD9
+pub const TVN_SELCHANGEDW: u32 = 0xFFFF_FE3D
+pub const TVN_ITEMEXPANDINGW: u32 = 0xFFFF_FE3A
+pub const TBN_GETINFOTIPW: u32 = 0xFFFF_FD31
+
+pub const LVIF_TEXT: u32 = 1
+pub const LVIF_IMAGE: u32 = 2
+pub const LVIF_STATE: u32 = 8
+pub const LVIS_FOCUSED: u32 = 1
+pub const LVIS_SELECTED: u32 = 2
+/// Drawn faded: a file that is cut or hidden.
+pub const LVIS_CUT: u32 = 4
+pub const LVIS_OVERLAY: u32 = 0xF00
+
+pub const TCM_GETITEMRECT: u32 = 0x130A
+pub const TCM_DELETEITEM: u32 = 0x1308
+pub const TCM_GETCURSEL: u32 = 0x130B
+pub const TCM_SETCURSEL: u32 = 0x130C
+pub const TCM_HITTEST: u32 = 0x130D
+pub const TCM_SETPADDING: u32 = 0x132B
+pub const TCM_SETITEMW: u32 = 0x133D
+pub const TCM_INSERTITEMW: u32 = 0x133E
+
+pub const TB_ENABLEBUTTON: u32 = 0x401
+pub const TB_BUTTONSTRUCTSIZE: u32 = 0x41E
+pub const TB_SETBUTTONSIZE: u32 = 0x41F
+pub const TB_SETBITMAPSIZE: u32 = 0x420
+pub const TB_ADDBUTTONSW: u32 = 0x444
+
+pub const TVM_DELETEITEM: u32 = 0x1101
+pub const TVM_EXPAND: u32 = 0x1102
+pub const TVM_SETIMAGELIST: u32 = 0x1109
+pub const TVM_GETNEXTITEM: u32 = 0x110A
+pub const TVM_SELECTITEM: u32 = 0x110B
+pub const TVM_HITTEST: u32 = 0x1111
+pub const TVM_SETITEMHEIGHT: u32 = 0x111B
+pub const TVM_SETEXTENDEDSTYLE: u32 = 0x112C
+pub const TVM_INSERTITEMW: u32 = 0x1132
+pub const TVM_SETITEMW: u32 = 0x113F
+
+pub const SB_SETPARTS: u32 = 0x404
+pub const SB_SETTEXTW: u32 = 0x40B
+pub const EM_SETSEL: u32 = 0xB1
+pub const EM_SETMARGINS: u32 = 0xD3
+pub const EM_SETCUEBANNER: u32 = 0x1501
+pub const CB_ADDSTRING: u32 = 0x143
+pub const CB_GETCURSEL: u32 = 0x147
+pub const CB_SETCURSEL: u32 = 0x14E
+pub const EN_CHANGE: u32 = 0x300
+pub const CBN_SELCHANGE: u32 = 1
+
+pub const VK_BACK: u64 = 0x08
+pub const VK_TAB: u64 = 0x09
+pub const VK_RETURN: u64 = 0x0D
+pub const VK_SHIFT: i32 = 0x10
+pub const VK_CONTROL: i32 = 0x11
+pub const VK_MENU: i32 = 0x12
+pub const VK_ESCAPE: u64 = 0x1B
+pub const VK_LEFT: u64 = 0x25
+pub const VK_UP: u64 = 0x26
+pub const VK_RIGHT: u64 = 0x27
+pub const VK_DOWN: u64 = 0x28
+pub const VK_DELETE: u64 = 0x2E
+pub const VK_F2: u64 = 0x71
+pub const VK_F3: u64 = 0x72
+pub const VK_F4: u64 = 0x73
+pub const VK_F5: u64 = 0x74
+
+// ---- small helpers ----
+
+/// A copy of `units` that Windows may keep pointing at. Free it with `unpin`.
+pub fn pin(units: [u16]) -> u64 needs { Sys } {
+    let at = Sys.heap_alloc(Sys.heap(), 0, units.len() * 2)
+    if at != 0 { Sys.copy_out(at, units, units.len() * 2) }
+    at
+}
+
+pub fn unpin(at: u64) needs { Sys } { if at != 0 { let _ = Sys.heap_free(Sys.heap(), 0, at) } }
+
+/// A path as Windows wants it, with a zero at the end. Long ones get the prefix that lifts the
+/// 260 character limit.
+pub fn wide_path(path: [u8]) -> Vec<u16> {
+    let units = wide_name(path)
+    if units.len() < 248 || path[0] == '\\' { return units }
+    let out = winapi.wide(r"\\?\")
+    out.truncate(4)
+    out.append_copy(units)
+    out
+}
+
+/// WTF-8 text as UTF-16 with a zero at the end.
+pub fn wide_name(name: [u8]) -> Vec<u16> {
+    match try std.utf16.wtf8_to_utf16(name) {
+        .Ok(u) => {
+            let out: Vec<u16> = u.clone()
+            out.push(0)
+            out
+        }
+        .Err(_) => winapi.wide(std.text.from_utf8_lossy(name))
+    }
+}
+
+/// The text at an address, up to its zero.
+pub fn text_at(at: u64) -> Vec<u8> needs { Sys } {
+    if at == 0 { return [] }
+    let n = Sys.wide_len(at).to_u64()
+    let units: Vec<u16> = Vec.filled(n + 1, 0)
+    Sys.copy_units(mut units, at, n * 2)
+    std.utf16.utf16_to_wtf8(units.view_of()[0..n])
+}
+
+/// The text in `units` up to its first zero, as WTF-8.
+pub fn narrow_name(units: [u16]) -> Vec<u8> {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_wtf8(units[0..n])
+}
+
+/// What Windows says about an error number.
+pub fn error_text(code: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(600, 0)
+    // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
+    let _ = Sys.error_text(0x1200, 0, code, 0, mut out, 600, 0)
+    winapi.narrow(out).trim().clone()
+}

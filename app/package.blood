@@ -1,0 +1,39 @@
+/// `fx.exe`: the explorer window. It runs as a normal user and never asks for more.
+Package {
+    name: "app"
+    entry: "app.main"
+    version: "0.1.0"
+    caps: [.Env, .Scheduler, .Fs]
+    deps: [
+        Dep { name: "index", caps: [.Scheduler] }
+        Dep { name: "model", caps: [.Scheduler] }
+        Dep { name: "winapi", caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "RegisterClassExW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "ShowWindow", "UpdateWindow",
+            "InvalidateRect", "PeekMessageW", "TranslateMessage", "DispatchMessageW", "MsgWaitForMultipleObjectsEx",
+            "PostQuitMessage", "SendMessageW", "PostMessageW", "MoveWindow", "SetWindowPos", "GetClientRect",
+            "GetWindowRect", "ScreenToClient", "ClientToScreen", "GetCursorPos", "LoadCursorW", "LoadIconW", "SetCursor",
+            "SetWindowLongPtrW", "GetWindowLongPtrW", "SetFocus", "GetFocus", "SetCapture", "ReleaseCapture",
+            "GetKeyState", "IsIconic", "GetDpiForWindow", "SetProcessDpiAwarenessContext", "SystemParametersInfoForDpi",
+            "SetWindowTextW", "GetWindowTextW", "GetWindowTextLengthW", "MessageBoxW", "MessageBeep",
+            "CreateFontIndirectW", "DeleteObject", "SetWindowTheme", "CreateActCtxW", "ActivateActCtx", "LoadLibraryW",
+            "GetModuleHandleW", "SHAutoComplete", "FindNextChangeNotification", "FindCloseChangeNotification",
+            "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory", "lstrlenW", "FindFirstFileExW",
+            "FindFirstChangeNotificationW", "GetFileAttributesW", "GetDiskFreeSpaceExW", "ExpandEnvironmentStringsW",
+            "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "GetDateFormatEx", "GetTimeFormatEx",
+            "GetNumberFormatEx", "StrFormatKBSizeW", "StrFormatByteSizeW", "FormatMessageW", "RegGetValueW",
+            "CoInitializeEx", "CoUninitialize", "OleInitialize", "CoTaskMemFree", "CoCreateInstance", "SHGetFileInfoW",
+            "SHGetKnownFolderPath", "SHGetIconOverlayIndexW", "SHParseDisplayName", "ShellExecuteExW", "fx_window", "@indirect",
+        ]
+        windows: Link {
+            libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        product: "Fast Explorer"
+        description: "Fast Explorer"
+    }
+}

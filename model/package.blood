@@ -1,0 +1,7 @@
+/// `model`: what the window shows, with no Windows calls: paths, folder listings and their order.
+/// Everything here is testable on its own.
+Package {
+    name: "model"
+    caps: [.Scheduler]
+    deps: [Dep { name: "index", caps: [.Scheduler] }]
+}

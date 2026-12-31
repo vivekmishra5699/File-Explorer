@@ -1,0 +1,88 @@
+namespace model
+
+priv fn b(s: str) -> Vec<u8> { bytes_of(s) }
+
+test "parents lead up to This PC" {
+    assert text_of(parent(b(r"C:\Users\Asha")) ?? b("?")) == r"C:\Users"
+    assert text_of(parent(b(r"C:\Users")) ?? b("?")) == r"C:\"
+    assert text_of(parent(b(r"C:\")) ?? b("?")) == ""
+    assert parent(b("")) is .None
+    assert text_of(parent(b(r"\\nas\films\new")) ?? b("?")) == r"\\nas\films"
+    assert text_of(parent(b(r"\\nas\films")) ?? b("?")) == ""
+}
+
+test "typed paths are tidied" {
+    assert text_of(clean(b(" \"c:/Users//Asha/\" "))) == r"C:\Users\Asha"
+    assert text_of(clean(b("d:"))) == r"D:\"
+    assert text_of(clean(b(r"D:\"))) == r"D:\"
+    assert text_of(clean(b(r"\\nas\films\"))) == r"\\nas\films"
+    assert text_of(clean(b(""))) == ""
+}
+
+test "joining and taking apart" {
+    assert text_of(join(b(r"C:\"), b("a.txt"))) == r"C:\a.txt"
+    assert text_of(join(b(r"C:\x"), b("a.txt"))) == r"C:\x\a.txt"
+    assert text_of(leaf(b(r"C:\x\a.txt"))) == "a.txt"
+    assert text_of(leaf(b(r"C:\"))) == r"C:\"
+    assert title(b("")) == "This PC" && title(b(r"C:\x")) == "x"
+    assert text_of(extension(b("Photo.JPG"))) == "jpg" && extension(b("Makefile")).len() == 0
+    assert stem_len(b("photo.tar.gz")) == 9 && stem_len(b(".gitignore")) == 10 && stem_len(b("x")) == 1
+    let up = ancestors(b(r"C:\a\b"))
+    assert up.len() == 3 && text_of(up[0]) == r"C:\" && text_of(up[2]) == r"C:\a\b"
+}
+
+priv fn sample() -> Listing {
+    let l = Listing.of(.Folder, b(r"C:\x"))
+    l.add(b("photo 10.jpg"), 32, 500, 30)
+    l.add(b("Zebra"), ATTR_FOLDER, 0, 10)
+    l.add(b("photo 2.jpg"), 32, 900, 20)
+    l.add(b("alpha"), ATTR_FOLDER, 0, 40)
+    l.add(b("notes.txt"), 32, 500, 50)
+    l
+}
+
+priv fn order_of(l: Listing) -> str {
+    let out = ""
+    for i in 0..l.len() {
+        if i > 0 { out.push("|") }
+        out.push(text_of(l.name(i)))
+    }
+    out
+}
+
+test "folders come first and numbers sort as numbers" {
+    let l = sample()
+    l.sort(Order {})
+    assert order_of(l) == "alpha|Zebra|notes.txt|photo 2.jpg|photo 10.jpg"
+    l.sort(Order { down: true })
+    assert order_of(l) == "Zebra|alpha|photo 10.jpg|photo 2.jpg|notes.txt"
+}
+
+test "other columns fall back to the name" {
+    let l = sample()
+    l.sort(Order { column: .Size, down: true })
+    assert order_of(l) == "alpha|Zebra|photo 2.jpg|notes.txt|photo 10.jpg"
+    l.sort(Order { column: .Modified })
+    assert order_of(l) == "Zebra|alpha|photo 2.jpg|photo 10.jpg|notes.txt"
+    l.sort(Order { column: .Type })
+    assert order_of(l) == "alpha|Zebra|photo 2.jpg|photo 10.jpg|notes.txt"
+}
+
+test "rows are found by what is typed" {
+    let l = sample()
+    l.sort(Order {})
+    assert l.find_start(0, b("PH")) == .Some(3)
+    assert l.find_start(4, b("photo")) == .Some(4)
+    assert l.find_start(4, b("a")) == .Some(0)
+    assert l.find_start(0, b("q")) is .None
+    assert l.find_name(b("NOTES.TXT")) == .Some(2)
+}
+
+test "a row knows its own folder" {
+    let l = Listing.of(.Results, b(r"C:\x"))
+    let deep = b(r"C:\x\deep")
+    let at = l.keep(deep)
+    l.add_from(at, deep.len().to_u32(), b("a.txt"), 32, 1, 1)
+    l.add(b("b.txt"), 32, 1, 1)
+    assert text_of(l.path_of(0)) == r"C:\x\deep\a.txt" && text_of(l.path_of(1)) == r"C:\x\b.txt"
+}

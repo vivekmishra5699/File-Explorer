@@ -1,0 +1,208 @@
+/// What the list shows, and the text and icon of every cell. The window callback reads this while
+/// the list paints, so nothing here may take long or call back into the window.
+namespace app
+
+/// Asks for the icon and type name of one kind of file, or of one file.
+pub struct Want { key: Vec<u8>, path: Vec<u8>, attrs: u32, by_type: bool }
+
+pub struct Look { icon: i32, kind: str }
+
+pub struct View {
+    /// The list shows `found` when set and `listing` otherwise.
+    searching: bool = false
+    listing: model.Listing
+    /// Index items, best match first.
+    found: Vec<u32> = []
+    columns: Vec<model.Column> = []
+    overlay: index.Overlay
+    /// Icons and type names seen so far, by extension or by path for files with their own icon.
+    looks: Map<Vec<u8>, Look>
+    /// Looks the list needed and didn't have.
+    wanted: Vec<Want> = []
+    /// Paths that were cut and not pasted yet, in lower case.
+    cut: Set<Vec<u8>>
+    link_overlay: u32 = 0
+}
+
+/// One row, whether it comes from a folder or from the index.
+pub struct Entry { name: Vec<u8>, attrs: u32, size: u64, mtime: u64 }
+
+pub fn Entry.is_folder(e: Entry) -> bool { (e.attrs & model.ATTR_FOLDER) != 0 }
+
+pub fn View.new() -> View {
+    View { listing: model.Listing.of(.Folder, []), overlay: index.Overlay.new(0), looks: Map.new(), cut: Set.new() }
+}
+
+pub fn View.len(v: View) -> u64 { if v.searching { v.found.len() } else { v.listing.len() } }
+
+/// `data` is the mapped index, or nothing when there is none.
+pub fn View.entry(v: View, data: [u8], i: u64) -> Option<Entry> {
+    if i >= v.len() { return .None }
+    if !v.searching {
+        let r = v.listing.rows[i]
+        return .Some(Entry { name: v.listing.name(i).to_vec(), attrs: r.attrs, size: r.size, mtime: r.mtime })
+    }
+    match try index.Index.open(data) {
+        .Err(_) => .None
+        .Ok(ix) => {
+            let item = v.found[i]
+            .Some(Entry {
+                name: index.item_name(ix, v.overlay, item).to_vec(), attrs: index.item_attrs(ix, v.overlay, item)
+                size: index.item_size(ix, v.overlay, item), mtime: index.item_mtime(ix, v.overlay, item)
+            })
+        }
+    }
+}
+
+/// The folder a row is in.
+pub fn View.place(v: View, data: [u8], i: u64) -> Vec<u8> {
+    if i >= v.len() { return [] }
+    if !v.searching { return v.listing.place(i).to_vec() }
+    match try index.Index.open(data) {
+        .Err(_) => []
+        .Ok(ix) => index.item_folder_path(ix, v.overlay, v.found[i])
+    }
+}
+
+pub fn View.path(v: View, data: [u8], i: u64) -> Vec<u8> {
+    if i >= v.len() { return [] }
+    if !v.searching { return v.listing.path_of(i) }
+    match try index.Index.open(data) {
+        .Err(_) => []
+        .Ok(ix) => index.item_path(ix, v.overlay, v.found[i])
+    }
+}
+
+// ---- icons and type names ----
+
+/// Kinds of files that carry their own icon.
+const OWN_ICON: [str; 9] = ["exe", "lnk", "ico", "url", "cur", "ani", "scr", "msc", "appref-ms"]
+
+priv fn has_own_icon(extension: [u8]) -> bool {
+    for o in OWN_ICON { if std.bytes.of_str(o) == extension { return true } }
+    false
+}
+
+/// The look of row `i`. When it isn't known yet, notes that it is wanted.
+priv fn View.look(mut v: View, data: [u8], i: u64, e: Entry) -> Look {
+    let ending: Vec<u8> = if e.is_folder() { ['\\'] } else { model.extension(e.name) }
+    // Folders with their own icon are marked read-only or system.
+    let own = if e.is_folder() { (e.attrs & 5) != 0 } else { has_own_icon(ending) }
+    if !v.searching && v.listing.kind is .Drives { own = true }
+    let key: Vec<u8> = if own { v.path(data, i) } else { ending.clone() }
+    if v.looks.get_view(key) is .Some(l) { return Look { icon: l.icon, kind: l.kind.clone() } }
+    let ask = true
+    for w in v.wanted { if w.key == key { ask = false } }
+    if ask {
+        v.wanted.push(Want {
+            key: key.clone(), path: if own { key.clone() } else { e.name.clone() }, attrs: e.attrs, by_type: !own
+        })
+    }
+    // Until the answer comes, the icon every file or folder of the kind has.
+    if own && v.looks.get_view(ending) is .Some(l) { return Look { icon: l.icon, kind: l.kind.clone() } }
+    Look { icon: if e.is_folder() { 3 } else { 0 }, kind: "" }
+}
+
+// ---- cells ----
+
+pub fn date_text(mtime: u64) -> str needs { Sys } {
+    if mtime == 0 { return "" }
+    let utc = SystemTime {}
+    let local = SystemTime {}
+    if Sys.to_system_time(FileTime { low: mtime.to_u32(), high: (mtime >> 32).to_u32() }, mut utc) == 0 || Sys.to_local_time(0, utc, mut local) == 0 { return "" }
+    let day: Vec<u16> = Vec.filled(40, 0)
+    let time: Vec<u16> = Vec.filled(40, 0)
+    let _ = Sys.date_text(0, 1, local, 0, mut day, 40, 0)
+    let _ = Sys.time_text(0, 2, local, 0, mut time, 40)
+    "${winapi.narrow(day)} ${winapi.narrow(time)}"
+}
+
+/// A size the way folders show it, in whole KB.
+pub fn kb_text(bytes: u64) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(40, 0)
+    let _ = Sys.kb_text(bytes.to_i64(), mut out, 40)
+    winapi.narrow(out)
+}
+
+/// A size in the unit that suits it, such as `3.42 GB`.
+pub fn size_text(bytes: u64) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(40, 0)
+    let _ = Sys.size_text(bytes.to_i64(), mut out, 40)
+    winapi.narrow(out)
+}
+
+/// A count with the separators of this PC's language, such as `19,82,267`.
+pub fn count_text(n: u64) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(60, 0)
+    if Sys.number_text(0, 0, winapi.wide("$n"), 0, mut out, 60) == 0 { return "$n" }
+    let text = winapi.narrow(out)
+    // The format adds decimals: keep what comes before them.
+    let end = text.len()
+    let digits: u64 = 0
+    while end > 0 && digits < 2 && text.byte(end - 1) >= '0' && text.byte(end - 1) <= '9' {
+        end -= 1
+        digits += 1
+    }
+    if digits == 2 && end > 1 { return text[0..end - 1].clone() }
+    text
+}
+
+priv fn View.cell(mut v: View, data: [u8], i: u64, column: model.Column, e: Entry) -> Vec<u8> needs { Sys } {
+    let drives = !v.searching && v.listing.kind is .Drives
+    match column {
+        .Name => e.name.clone()
+        .Place => v.place(data, i)
+        .Modified => model.bytes_of(date_text(e.mtime))
+        .Type => model.bytes_of(v.look(data, i, e).kind)
+        .Size => if e.is_folder() { [] } else { model.bytes_of(kb_text(e.size)) }
+        .Total => if drives && e.size > 0 { model.bytes_of(size_text(e.size)) } else { [] }
+        .Free => if drives && e.size > 0 { model.bytes_of(size_text(e.mtime)) } else { [] }
+    }
+}
+
+/// Fills in what the list asked for about one cell.
+pub fn answer_cell(mut v: View, data: [u8], mut ask: CellAsk) needs { Sys } {
+    let i = ask.item.to_u64()
+    if ask.item < 0 { return }
+    let .Some(e) = v.entry(data, i) else { return }
+    if (ask.mask & LVIF_TEXT) != 0 && ask.text != 0 && ask.text_max > 0 && ask.sub.to_u64() < v.columns.len() {
+        let column = v.columns[ask.sub.to_u64()]
+        let units = wide_name(v.cell(data, i, column, e))
+        let room = ask.text_max.to_u64()
+        if units.len() > room {
+            units.truncate(room)
+            units[room - 1] = 0
+        }
+        Sys.copy_out(ask.text, units, units.len() * 2)
+    }
+    if ask.sub != 0 { return }
+    if (ask.mask & LVIF_IMAGE) != 0 { ask.image = v.look(data, i, e).icon }
+    if (ask.mask & LVIF_STATE) != 0 {
+        let state: u32 = 0
+        if (e.attrs & model.ATTR_HIDDEN) != 0 { state = state | LVIS_CUT }
+        if v.cut.len() > 0 && v.cut.contains(index.fold_ascii(v.path(data, i))) { state = state | LVIS_CUT }
+        if !e.is_folder() {
+            let ending = model.extension(e.name)
+            if ending == b"lnk" || ending == b"url" { state = state | v.link_overlay }
+        }
+        ask.state = (ask.state & ~(LVIS_CUT | LVIS_OVERLAY)) | state
+    }
+}
+
+/// The row whose name starts with `typed`, looking from `from` on and round to the start.
+pub fn View.find_typed(v: View, data: [u8], from: u64, typed: [u8]) -> Option<u64> {
+    if !v.searching { return v.listing.find_start(from, typed) }
+    match try index.Index.open(data) {
+        .Err(_) => .None
+        .Ok(ix) => {
+            let folded = index.fold_name(typed)
+            let n = v.found.len()
+            let looked = if n > 200_000 { 200_000 } else { n }
+            for k in 0..looked {
+                let i = (from + k) % n
+                if index.starts_with_folded(index.item_name(ix, v.overlay, v.found[i]), folded) { return .Some(i) }
+            }
+            .None
+        }
+    }
+}

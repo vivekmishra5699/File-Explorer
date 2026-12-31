@@ -1,0 +1,981 @@
+/// The state behind the window, and what every click and key does to it.
+namespace app
+
+/// How a folder came to be shown, which decides what Back does afterwards.
+@derive(Copy, Eq)
+pub enum Step { Go, Back, Forward, Stay }
+
+/// A folder being read.
+pub struct Going { serial: u64, tab: u64, path: Vec<u8>, step: Step, select: Vec<u8>, asked_at: u64 }
+
+pub struct Tab {
+    id: u64
+    path: Vec<u8> = []
+    back: Vec<Vec<u8>> = []
+    forward: Vec<Vec<u8>> = []
+    order: model.Order = model.Order {}
+    /// The rows, while another tab is in front. The front tab's rows are in the `View`.
+    listing: model.Listing
+    /// Names that were selected and the first visible row, to come back to.
+    selected: Vec<Vec<u8>> = []
+    scroll: i64 = 0
+    query: str = ""
+    scope: i64 = 0
+}
+
+/// A folder in the tree.
+pub struct Node { path: Vec<u8>, item: u64, asked: bool = false }
+
+@derive(Copy, Eq)
+pub enum Lane { Folders, Trees, Looks, Shell }
+
+pub struct Errand { lane: Lane, job: Job }
+
+@derive(Copy, Eq)
+pub enum Layout { Folder, Drives, Found }
+
+pub struct App {
+    f: Frame
+    state: u64
+    tabs: Vec<Tab> = []
+    now: u64 = 0
+    next_id: u64 = 1
+    errands: Vec<Errand> = []
+    serial: u64 = 0
+    going: Option<Going> = .None
+    /// Signalled when the folder in front changes; 0 when there is none.
+    watch: u64 = 0
+    /// When the folder last changed without being read again; 0 when it is up to date.
+    stale_since: u64 = 0
+    read_ms: u64 = 0
+    nodes: Vec<Node> = []
+    hidden: bool = false
+    system: bool = false
+    layout: Option<Layout> = .None
+    widths: Vec<Vec<i32>> = [[340, 135, 170, 95], [260, 150, 100, 110], [300, 400, 135, 150, 95]]
+    dragging: bool = false
+    last_focus: u64 = 0
+}
+
+const MS: u64 = 1_000_000
+/// Placed after the last tab; picking it opens a new one.
+const PLUS: str = "  +  "
+
+// ---- getting at the shared view ----
+
+pub fn App.take_view(a: App) -> View { std.hot.box_take<View>(a.f.view) }
+
+pub fn App.put_view(a: App, move v: View) { std.hot.box_put<View>(a.f.view, move v) }
+
+/// The path of a row.
+pub fn App.row_path(a: App, row: u64) -> Vec<u8> {
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let path = v.path(m.view_of(), row)
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    path
+}
+
+pub fn App.row_place(a: App, row: u64) -> Vec<u8> {
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let path = v.place(m.view_of(), row)
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    path
+}
+
+pub fn App.row_entry(a: App, row: u64) -> Option<Entry> {
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let e = v.entry(m.view_of(), row)
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    e
+}
+
+pub fn App.row_count(a: App) -> u64 {
+    std.hot.with_box<View, u64>(a.f.view) { v => v.len() }
+}
+
+// ---- the list ----
+
+/// The next row after `from` with a state: 1 is focused, 2 selected.
+pub fn App.next_row(a: App, from: i64, state: i64) -> i64 needs { Ui } { Ui.send(a.f.list, LVM_GETNEXTITEM, from.to_u64(), state) }
+
+/// The selected rows, up to `limit` of them.
+pub fn App.selected_rows(a: App, limit: u64) -> Vec<u64> needs { Ui } {
+    let out: Vec<u64> = []
+    let at: i64 = -1
+    while out.len() < limit {
+        at = a.next_row(at, 2)
+        if at < 0 { break }
+        out.push(at.to_u64())
+    }
+    out
+}
+
+pub fn App.set_row_state(a: App, row: i64, state: u32, mask: u32) needs { Ui } {
+    let _ = Ui.send_item(a.f.list, LVM_SETITEMSTATE, row.to_u64(), ListItem { state, state_mask: mask })
+}
+
+/// Selects one row alone and brings it into view.
+pub fn App.select_only(a: App, row: u64) needs { Ui } {
+    a.set_row_state(-1, 0, LVIS_SELECTED)
+    a.set_row_state(row.to_i64(), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED)
+    let _ = Ui.send(a.f.list, LVM_SETSELECTIONMARK, 0, row.to_i64())
+    let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, row, 0)
+}
+
+/// Gives the list the columns that go with what it shows.
+priv fn App.use_layout(mut a: App, now: Layout) needs { Ui, Sys } {
+    if a.layout == .Some(now) { return }
+    a.save_widths()
+    let columns: Vec<model.Column> = match now {
+        .Folder => [.Name, .Modified, .Type, .Size]
+        .Drives => [.Name, .Type, .Total, .Free]
+        .Found => [.Name, .Place, .Modified, .Type, .Size]
+    }
+    while Ui.send(a.f.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+    let widths = a.widths[layout_slot(now)].clone()
+    for i in 0..columns.len() {
+        let text = pin(winapi.wide(column_title(columns[i])))
+        let right = columns[i] is .Size | .Total | .Free
+        // LVCF_FMT | LVCF_WIDTH | LVCF_TEXT
+        let _ = Ui.send_column(a.f.list, LVM_INSERTCOLUMNW, i, ListColumn { mask: 7, fmt: if right { 1 } else { 0 }, cx: a.f.px(widths[i]), text })
+        unpin(text)
+    }
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.columns = columns.clone() }
+    a.layout = .Some(now)
+}
+
+priv fn layout_slot(l: Layout) -> u64 { match l { .Folder => 0, .Drives => 1, .Found => 2 } }
+
+priv fn App.save_widths(mut a: App) needs { Ui } {
+    let .Some(l) = a.layout else { return }
+    let slot = layout_slot(l)
+    for i in 0..a.widths[slot].len() {
+        let w = Ui.send(a.f.list, LVM_GETCOLUMNWIDTH, i, 0).to_i32()
+        if w > 0 { a.widths[slot][i] = w * 96 / a.f.dpi }
+    }
+}
+
+priv fn column_title(c: model.Column) -> str {
+    match c {
+        .Name => "Name"
+        .Place => "Folder"
+        .Modified => "Date modified"
+        .Type => "Type"
+        .Size => "Size"
+        .Total => "Total size"
+        .Free => "Free space"
+    }
+}
+
+/// Draws the small arrow on the column the rows are ordered by.
+pub fn App.show_order(a: App, order: Option<model.Order>) needs { Ui } {
+    let head = Ui.send(a.f.list, LVM_GETHEADER, 0, 0).to_u64()
+    let columns = std.hot.with_box<View, Vec<model.Column>>(a.f.view) { v => v.columns.clone() }
+    for i in 0..columns.len() {
+        // HDI_FORMAT; HDF_SORTUP 0x400, HDF_SORTDOWN 0x200
+        let h = HeadItem { mask: 4 }
+        let _ = Ui.send_head(head, 0x120B, i, mut h)
+        h.fmt = h.fmt & ~0x600
+        if order is .Some(o) { if o.column == columns[i] { h.fmt = h.fmt | (if o.down { 0x200 } else { 0x400 }) } }
+        let _ = Ui.send_head(head, 0x120C, i, mut h)
+    }
+}
+
+/// Tells the list how many rows there are and paints them.
+pub fn App.recount(mut a: App, layout: Layout) needs { Ui, Sys } {
+    a.use_layout(layout)
+    let n = a.row_count()
+    // LVSICF_NOSCROLL
+    let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, n, 2)
+    let _ = Ui.invalidate(a.f.list, 0, 0)
+}
+
+/// Shows the folder rows in the view, with `select` selected and the list scrolled to `scroll`.
+priv fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64) needs { Ui, Sys } {
+    a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+    let drives = std.hot.with_box_mut<View, bool>(a.f.view) { mut v =>
+        v.searching = false
+        v.found = []
+        v.listing.kind is .Drives
+    }
+    a.recount(if drives { .Drives } else { .Folder })
+    a.show_order(if drives { .None } else { .Some(a.tabs[a.now].order) })
+    a.scroll_to(scroll)
+    let first = true
+    if select.len() > 0 {
+        for row in a.rows_named(select) {
+            let state = if first { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_SELECTED }
+            a.set_row_state(row.to_i64(), state, state)
+            if first {
+                let _ = Ui.send(a.f.list, LVM_SETSELECTIONMARK, 0, row.to_i64())
+                if scroll == 0 { let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, row, 0) }
+            }
+            first = false
+        }
+    }
+    if first { a.set_row_state(0, LVIS_FOCUSED, LVIS_FOCUSED) }
+    a.show_status()
+}
+
+/// Makes `row` the first visible one.
+priv fn App.scroll_to(a: App, row: i64) needs { Ui } {
+    let top = Ui.send(a.f.list, LVM_GETTOPINDEX, 0, 0)
+    if top == row { return }
+    let r = Rect {}
+    if Ui.send_rect(a.f.list, LVM_GETITEMRECT, top.to_u64(), mut r) == 0 { return }
+    let _ = Ui.send(a.f.list, LVM_SCROLL, 0, (row - top) * (r.bottom - r.top).to_i64())
+}
+
+priv fn App.rows_named(a: App, names: Vec<Vec<u8>>) -> Vec<u64> {
+    std.hot.with_box<View, Vec<u64>>(a.f.view) { v =>
+        let out: Vec<u64> = []
+        if names.len() == 1 {
+            if v.listing.find_name(names[0]) is .Some(i) { out.push(i) }
+        } else {
+            let want: Set<Vec<u8>> = Set.new()
+            for n in names { let _ = want.insert(n.clone()) }
+            for i in 0..v.listing.len() { if want.contains(v.listing.name(i).to_vec()) { out.push(i) } }
+        }
+        out
+    }
+}
+
+/// Names of the selected rows, to select them again after the rows change.
+priv fn App.selected_names(a: App) -> Vec<Vec<u8>> needs { Ui } {
+    let rows = a.selected_rows(5000)
+    std.hot.with_box<View, Vec<Vec<u8>>>(a.f.view) { v =>
+        let out: Vec<Vec<u8>> = []
+        if !v.searching { for r in rows { if r < v.listing.len() { out.push(v.listing.name(r).to_vec()) } } }
+        out
+    }
+}
+
+// ---- the line at the bottom ----
+
+pub fn App.show_status(a: App) needs { Ui, Sys } {
+    let total = a.row_count()
+    let picked = Ui.send(a.f.list, LVM_GETSELECTEDCOUNT, 0, 0).to_u64()
+    let text = "  ${count_text(total)} ${if total == 1 { "item" } else { "items" }}"
+    if picked > 0 {
+        text.push("     ${count_text(picked)} selected")
+        if picked <= 2000 {
+            let bytes: u64 = 0
+            let folders = false
+            for row in a.selected_rows(2000) {
+                if a.row_entry(row) is .Some(e) {
+                    if e.is_folder() { folders = true } else { bytes += e.size }
+                }
+            }
+            if !folders { text.push("  ${size_text(bytes)}") }
+        }
+    }
+    a.say(text)
+}
+
+pub fn App.say(a: App, text: str) needs { Ui } { let _ = Ui.send_text(a.f.status, SB_SETTEXTW, 0, winapi.wide(text)) }
+
+pub fn App.complain(a: App, text: str) needs { Ui } {
+    // MB_ICONWARNING
+    let _ = Ui.message_box(a.f.top, winapi.wide(text), winapi.wide("Fast Explorer"), 0x30)
+}
+
+// ---- going places ----
+
+/// Starts reading a folder. The list changes when it has been read.
+pub fn App.go(mut a: App, path: [u8], step: Step, select: [u8]) needs { Ui } {
+    a.serial += 1
+    let tab = a.tabs[a.now].id
+    let order = a.tabs[a.now].order
+    a.going = .Some(Going { serial: a.serial, tab, path: path.to_vec(), step, select: select.to_vec(), asked_at: std.perf.now_ns() })
+    a.errands.push(Errand { lane: .Folders, job: .List { serial: a.serial, path: path.to_vec(), order, hidden: a.hidden, system: a.system } })
+}
+
+pub fn App.go_back(mut a: App) needs { Ui } {
+    let t = a.tabs[a.now].back.len()
+    if t == 0 { return }
+    let to = a.tabs[a.now].back[t - 1].clone()
+    let from = a.tabs[a.now].path.clone()
+    a.go(to, .Back, came_from(from, to))
+}
+
+pub fn App.go_forward(mut a: App) needs { Ui } {
+    let t = a.tabs[a.now].forward.len()
+    if t == 0 { return }
+    let to = a.tabs[a.now].forward[t - 1].clone()
+    a.go(to, .Forward, [])
+}
+
+pub fn App.go_up(mut a: App) needs { Ui } {
+    let from = a.tabs[a.now].path.clone()
+    let .Some(to) = model.parent(from) else { return }
+    a.go(to, .Go, came_from(from, to))
+}
+
+pub fn App.refresh(mut a: App) needs { Ui } {
+    let path = a.tabs[a.now].path.clone()
+    a.go(path, .Stay, [])
+}
+
+/// The name to select in `to` after leaving `from`: the folder below `to` that led to `from`.
+priv fn came_from(from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+    let at = from.clone()
+    loop {
+        let .Some(up) = model.parent(at) else { return [] }
+        if model.same_path(up, to) { return model.leaf(at).to_vec() }
+        at = up.clone()
+    }
+}
+
+/// A folder has been read.
+priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: u32, watch: u64, took_ms: u64) needs { Ui, Sys } {
+    let wanted = false
+    if a.going is .Some(g) { wanted = g.serial == serial }
+    if !wanted {
+        if watch != 0 { let _ = Ui.close_change(watch) }
+        return
+    }
+    let .Some(g) = a.going.clone() else { return }
+    a.going = .None
+    if error != 0 {
+        if watch != 0 { let _ = Ui.close_change(watch) }
+        a.stale_since = 0
+        // The folder on screen went away: show the one it was in.
+        if g.step == .Stay && (error == 2 || error == 3) {
+            if model.parent(g.path) is .Some(up) { a.go(up, .Go, []) }
+            return
+        }
+        a.complain("${model.title(g.path)} can't be opened.\n\n${error_text(error)}")
+        a.show_address()
+        return
+    }
+    let slot: Option<u64> = .None
+    for i in 0..a.tabs.len() { if a.tabs[i].id == g.tab { slot = .Some(i) } }
+    let .Some(t) = slot else {
+        if watch != 0 { let _ = Ui.close_change(watch) }
+        return
+    }
+    let select: Vec<Vec<u8>> = []
+    let scroll: i64 = 0
+    let front = t == a.now
+    match g.step {
+        .Go => {
+            if !model.same_path(a.tabs[t].path, g.path) {
+                a.tabs[t].back.push(a.tabs[t].path.clone())
+                a.tabs[t].forward.clear()
+            }
+        }
+        .Back => {
+            a.tabs[t].forward.push(a.tabs[t].path.clone())
+            let _ = a.tabs[t].back.try_pop()
+        }
+        .Forward => {
+            a.tabs[t].back.push(a.tabs[t].path.clone())
+            let _ = a.tabs[t].forward.try_pop()
+        }
+        .Stay => {
+            select = if front && a.tabs[t].selected.len() == 0 { a.selected_names() } else { a.tabs[t].selected.clone() }
+            scroll = if front && a.tabs[t].selected.len() == 0 { Ui.send(a.f.list, LVM_GETTOPINDEX, 0, 0) } else { a.tabs[t].scroll }
+        }
+    }
+    a.tabs[t].selected.clear()
+    if g.select.len() > 0 {
+        select = [g.select.clone()]
+        scroll = 0
+    }
+    a.tabs[t].path = g.path.clone()
+    if !front {
+        if watch != 0 { let _ = Ui.close_change(watch) }
+        a.tabs[t].listing = move listing
+        a.show_tabs()
+        return
+    }
+    if a.watch != 0 { let _ = Ui.close_change(a.watch) }
+    a.watch = watch
+    a.stale_since = 0
+    a.read_ms = took_ms
+    let v = a.take_view()
+    v.listing = move listing
+    let searching = v.searching
+    a.put_view(move v)
+    if g.step != .Stay { a.clear_search() }
+    if g.step != .Stay || !searching { a.show_listing(select, scroll) }
+    if g.step != .Stay { a.show_place() }
+}
+
+/// Everything around the list that says where we are.
+pub fn App.show_place(mut a: App) needs { Ui, Sys } {
+    a.show_address()
+    a.show_tabs()
+    a.show_tools()
+    let _ = Ui.set_text(a.f.top, winapi.wide("${model.title(a.tabs[a.now].path)} - Fast Explorer"))
+    a.show_in_tree()
+}
+
+priv fn App.show_address(a: App) needs { Ui } {
+    let path = a.tabs[a.now].path.clone()
+    let _ = Ui.set_text(a.f.address, if path.len() == 0 { winapi.wide("This PC") } else { wide_name(path) })
+}
+
+priv fn App.show_tools(a: App) needs { Ui } {
+    let t = a.now
+    let _ = Ui.send(a.f.tools, TB_ENABLEBUTTON, TOOL_BACK.to_u64(), if a.tabs[t].back.len() > 0 { 1 } else { 0 })
+    let _ = Ui.send(a.f.tools, TB_ENABLEBUTTON, TOOL_FORWARD.to_u64(), if a.tabs[t].forward.len() > 0 { 1 } else { 0 })
+    let _ = Ui.send(a.f.tools, TB_ENABLEBUTTON, TOOL_UP.to_u64(), if a.tabs[t].path.len() > 0 { 1 } else { 0 })
+}
+
+/// Goes to what was typed in the address bar, or opens it when it is a file.
+priv fn App.go_typed(mut a: App) needs { Ui, Sys } {
+    let typed = winapi.wide(a.text_in(a.f.address))
+    let room: Vec<u16> = Vec.filled(4096, 0)
+    if Sys.expand(typed, mut room, 4096) == 0 { return }
+    let path = model.clean(narrow_name(room))
+    if path.len() == 0 || model.text_of(path).lower() == "this pc" {
+        a.go([], .Go, [])
+        a.focus_list()
+        return
+    }
+    if path[0] != '\\' && (path.len() < 2 || path[1] != ':') { path = model.join(a.tabs[a.now].path, path) }
+    let attrs = Sys.attributes(wide_path(path))
+    if attrs != 0xFFFF_FFFF && (attrs & model.ATTR_FOLDER) == 0 {
+        a.open_path(path, model.parent(path) ?? [])
+        a.show_address()
+    } else {
+        a.go(path, .Go, [])
+    }
+    a.focus_list()
+}
+
+pub fn App.text_in(a: App, edit: u64) -> str needs { Ui } {
+    let n = Ui.text_length(edit).to_u64() + 1
+    let out: Vec<u16> = Vec.filled(n, 0)
+    let _ = Ui.get_text(edit, mut out, n.to_i32())
+    winapi.narrow(out)
+}
+
+pub fn App.focus_list(a: App) needs { Ui } { let _ = Ui.set_focus(a.f.list) }
+
+/// Opens what a row stands for: goes into a folder, or starts a file's program.
+pub fn App.open_row(mut a: App, row: u64) needs { Ui, Sys } {
+    let .Some(e) = a.row_entry(row) else { return }
+    let path = a.row_path(row)
+    if path.len() == 0 { return }
+    if e.is_folder() { a.go(path, .Go, []) } else { a.open_path(path, a.row_place(row)) }
+}
+
+pub fn App.open_path(mut a: App, path: Vec<u8>, place: Vec<u8>) {
+    a.errands.push(Errand { lane: .Shell, job: .Open { path: path.clone(), place: place.clone(), verb: "" } })
+}
+
+/// Opens everything that is selected. Folders after the first go to new tabs.
+priv fn App.open_selected(mut a: App) needs { Ui, Sys } {
+    let rows = a.selected_rows(16)
+    if rows.len() == 1 {
+        a.open_row(rows[0])
+        return
+    }
+    let paths: Vec<(Vec<u8>, Vec<u8>, bool)> = []
+    for r in rows { if a.row_entry(r) is .Some(e) { paths.push((a.row_path(r), a.row_place(r), e.is_folder())) } }
+    for p in paths { if p.2 { a.open_tab(p.0, false) } else { a.open_path(p.0, p.1) } }
+}
+
+// ---- tabs ----
+
+/// Adds a tab at `path`, in front or behind.
+pub fn App.open_tab(mut a: App, path: Vec<u8>, front: bool) needs { Ui, Sys } {
+    let id = a.next_id
+    a.next_id += 1
+    let order = if a.tabs.len() > 0 { a.tabs[a.now].order } else { model.Order {} }
+    a.tabs.push(Tab { id, path: path.clone(), order, listing: model.Listing.of(.Folder, path) })
+    if a.tabs.len() == 1 || front { a.switch_to(a.tabs.len() - 1) } else { a.show_tabs() }
+}
+
+/// Puts another tab in front.
+pub fn App.switch_to(mut a: App, to: u64) needs { Ui, Sys } {
+    if to >= a.tabs.len() { return }
+    if to != a.now {
+        let old = a.now
+        a.tabs[old].selected = a.selected_names()
+        a.tabs[old].scroll = Ui.send(a.f.list, LVM_GETTOPINDEX, 0, 0)
+        a.tabs[old].query = a.text_in(a.f.search)
+        a.tabs[old].scope = Ui.send(a.f.scope, CB_GETCURSEL, 0, 0)
+        let v = a.take_view()
+        a.tabs[old].listing = v.listing.clone()
+        a.put_view(move v)
+    }
+    a.now = to
+    if a.watch != 0 { let _ = Ui.close_change(a.watch) }
+    a.watch = 0
+    let v = a.take_view()
+    v.listing = a.tabs[to].listing.clone()
+    v.searching = false
+    a.put_view(move v)
+    let selected = a.tabs[to].selected.clone()
+    let scroll = a.tabs[to].scroll
+    a.show_listing(selected, scroll)
+    a.show_place()
+    a.restore_search(a.tabs[to].query.clone(), a.tabs[to].scope)
+    // Read it again: it may have changed while it was behind.
+    a.refresh()
+}
+
+pub fn App.close_tab(mut a: App, at: u64) needs { Ui, Sys } {
+    if at >= a.tabs.len() { return }
+    if a.tabs.len() == 1 {
+        let _ = Ui.destroy(a.f.top)
+        return
+    }
+    if at == a.now {
+        a.switch_to(if at + 1 < a.tabs.len() { at + 1 } else { at - 1 })
+    }
+    let _ = a.tabs.try_remove(at)
+    if a.now > at { a.now -= 1 }
+    a.show_tabs()
+}
+
+/// Makes the tab control match `tabs`.
+pub fn App.show_tabs(a: App) needs { Ui, Sys } {
+    let want = a.tabs.len() + 1
+    // TCM_GETITEMCOUNT
+    let have = Ui.send(a.f.tabs, 0x1304, 0, 0).to_u64()
+    while have > want {
+        have -= 1
+        let _ = Ui.send(a.f.tabs, TCM_DELETEITEM, have, 0)
+    }
+    for i in 0..want {
+        let label = if i < a.tabs.len() { "${short_title(a.tabs[i].path)}   \u{2715}" } else { PLUS }
+        let text = pin(winapi.wide(label))
+        let _ = Ui.send_tab(a.f.tabs, if i < have { TCM_SETITEMW } else { TCM_INSERTITEMW }, i, TabItem { mask: 1, text })
+        unpin(text)
+    }
+    let _ = Ui.send(a.f.tabs, TCM_SETCURSEL, a.now, 0)
+}
+
+priv fn short_title(path: Vec<u8>) -> str {
+    let t = model.title(path)
+    let out = ""
+    let n: u64 = 0
+    for c in t.chars() {
+        if n == 28 {
+            out.push("\u{2026}")
+            break
+        }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+// ---- the tree ----
+
+/// Adds a folder to the tree and returns its number.
+priv fn App.add_branch(mut a: App, under: u64, path: [u8], title: str, opens: bool) -> u64 needs { Ui, Sys } {
+    let node = a.nodes.len()
+    let text = pin(wide_name(model.bytes_of(title)))
+    let icon = if path.len() == 0 { shell_icon(if node == 0 { "shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}" } else { "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" }) } else { a.branch_icon(path) }
+    // TVIF_TEXT | TVIF_IMAGE | TVIF_PARAM | TVIF_SELECTEDIMAGE | TVIF_CHILDREN; after TVI_LAST
+    let item = TreeItem { mask: 0x67, text, image: icon, selected_image: icon, children: if opens { 1 } else { 0 }, param: node.to_i64() }
+    let at = Ui.send_insert(a.f.tree, TVM_INSERTITEMW, 0, TreeInsert { parent: under, after: 0xFFFF_FFFF_FFFF_0002, item }).to_u64()
+    unpin(text)
+    a.nodes.push(Node { path: path.to_vec(), item: at })
+    node
+}
+
+/// The icon for a folder in the tree, for now or for good.
+priv fn App.branch_icon(a: App, path: [u8]) -> i32 {
+    std.hot.with_box<View, i32>(a.f.view) { v =>
+        if v.looks.get_view(path.to_vec()) is .Some(l) { return l.icon }
+        if v.looks.get_view([92]) is .Some(l) { return l.icon }
+        3
+    }
+}
+
+/// The icon of a place that is no folder on disk, such as "This PC".
+priv fn shell_icon(name: str) -> i32 needs { Sys } {
+    let id: u64 = 0
+    let attrs: u32 = 0
+    if Sys.parse_name(winapi.wide(name), 0, mut id, 0, mut attrs) != 0 { return 3 }
+    let info: Vec<u8> = Vec.filled(696, 0)
+    // SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON
+    let _ = Sys.id_look(id, 0, mut info, 696, 0x4009)
+    Sys.com_free(id)
+    std.bytes.load_u32_le(info, 8).to_i32()
+}
+
+/// The folders every PC has, by their numbers.
+const DESKTOP: Guid = Guid { a: 0xB4BF_CC3A, b: 0xDB2C, c: 0x424C, d: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41] }
+const DOWNLOADS: Guid = Guid { a: 0x374D_E290, b: 0x123F, c: 0x4565, d: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B] }
+const DOCUMENTS: Guid = Guid { a: 0xFDD3_9AD0, b: 0x238F, c: 0x46AF, d: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7] }
+const PICTURES: Guid = Guid { a: 0x33E2_8130, b: 0x4E1E, c: 0x4676, d: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB] }
+const MUSIC: Guid = Guid { a: 0x4BD8_D571, b: 0x6D19, c: 0x48D3, d: [0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43] }
+const VIDEOS: Guid = Guid { a: 0x1898_9B1D, b: 0x99B5, c: 0x455B, d: [0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC] }
+
+priv fn known_folder(id: Guid) -> Vec<u8> needs { Sys } {
+    let at: u64 = 0
+    let ok = Sys.known_folder(id, 0, 0, mut at) == 0
+    let path = if ok { text_at(at) } else { [] }
+    if at != 0 { Sys.com_free(at) }
+    path
+}
+
+/// Fills the tree with its two groups.
+pub fn App.fill_tree(mut a: App) needs { Ui, Sys, winapi.Kernel } {
+    let quick = a.add_branch(0xFFFF_FFFF_FFFF_0000, [], "Quick access", true)
+    a.nodes[quick].asked = true
+    let quick_item = a.nodes[quick].item
+    let places: [(Guid, str); 6] = [(DESKTOP, "Desktop"), (DOWNLOADS, "Downloads"), (DOCUMENTS, "Documents"), (PICTURES, "Pictures"), (MUSIC, "Music"), (VIDEOS, "Videos")]
+    for p in places {
+        let path = known_folder(p.0)
+        if path.len() == 0 { continue }
+        let _ = a.add_branch(quick_item, path, p.1, true)
+        a.want_look(path)
+    }
+    let pc = a.add_branch(0xFFFF_FFFF_FFFF_0000, [], "This PC", true)
+    a.nodes[pc].asked = true
+    let pc_item = a.nodes[pc].item
+    let drives = read_drives()
+    for i in 0..drives.len() {
+        let root = drives.place(i).to_vec()
+        let _ = a.add_branch(pc_item, root, model.text_of(drives.name(i)), true)
+        a.want_look(root)
+    }
+    // TVE_EXPAND
+    let _ = Ui.send(a.f.tree, TVM_EXPAND, 2, quick_item.to_i64())
+    let _ = Ui.send(a.f.tree, TVM_EXPAND, 2, pc_item.to_i64())
+}
+
+pub fn App.want_look(mut a: App, path: [u8]) {
+    a.errands.push(Errand { lane: .Looks, job: .Look(Want { key: path.to_vec(), path: path.to_vec(), attrs: model.ATTR_FOLDER, by_type: false }) })
+}
+
+/// The folders below a branch have been read.
+priv fn App.grow_branch(mut a: App, node: u64, names: Vec<Vec<u8>>) needs { Ui, Sys } {
+    if node >= a.nodes.len() { return }
+    let item = a.nodes[node].item
+    let path = a.nodes[node].path.clone()
+    for n in names { let _ = a.add_branch(item, model.join(path, n), model.text_of(n), true) }
+    if names.len() == 0 {
+        // TVIF_CHILDREN: nothing below, so no arrow.
+        let bare = TreeItem { mask: 0x40, item }
+        let _ = Ui.send_tree(a.f.tree, TVM_SETITEMW, 0, mut bare)
+    }
+    let _ = Ui.send(a.f.tree, TVM_EXPAND, 2, item.to_i64())
+}
+
+/// Marks the folder on screen in the tree when it is already there.
+priv fn App.show_in_tree(a: App) needs { Ui } {
+    let path = a.tabs[a.now].path.clone()
+    let item: u64 = 0
+    // The first match is in Quick access, the later one below its drive.
+    for i in 1..a.nodes.len() {
+        if model.same_path(a.nodes[i].path, path) {
+            item = a.nodes[i].item
+            break
+        }
+    }
+    // TVGN_CARET
+    let _ = Ui.send(a.f.tree, TVM_SELECTITEM, 9, item.to_i64())
+}
+
+// ---- news from the workers ----
+
+pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
+    match move n {
+        .Listed { serial, listing, error, watch, took_ms } => a.arrive(serial, move listing, error, watch, took_ms)
+        .Branch { node, names } => a.grow_branch(node, names)
+        .Look { key, icon, kind } => {
+            for i in 0..a.nodes.len() {
+                if a.nodes[i].path.len() == 0 || a.nodes[i].path != key { continue }
+                // TVIF_IMAGE | TVIF_SELECTEDIMAGE
+                let t = TreeItem { mask: 0x22, item: a.nodes[i].item, image: icon, selected_image: icon }
+                let _ = Ui.send_tree(a.f.tree, TVM_SETITEMW, 0, mut t)
+            }
+            let v = a.take_view()
+            v.looks.insert(key.clone(), Look { icon, kind: kind.clone() })
+            v.wanted.retain { w => w.key != key }
+            a.put_view(move v)
+            let top = Ui.send(a.f.list, LVM_GETTOPINDEX, 0, 0)
+            let page = Ui.send(a.f.list, LVM_GETCOUNTPERPAGE, 0, 0)
+            let _ = Ui.send(a.f.list, LVM_REDRAWITEMS, top.to_u64(), top + page + 1)
+        }
+        .Failed { text } => a.complain(text)
+    }
+}
+
+// ---- events ----
+
+/// Handles everything the callback noted down, and sends off the looks the list wanted.
+pub fn App.settle(mut a: App) needs { Ui, Sys } {
+    loop {
+        let events = std.hot.with_box_mut<Inbox, Vec<Event>>(a.f.inbox) { mut box =>
+            let out = box.events.clone()
+            box.events.clear()
+            out
+        }
+        if events.len() == 0 { break }
+        for e in events { a.handle(e) }
+    }
+    let wanted = std.hot.with_box_mut<View, Vec<Want>>(a.f.view) { mut v =>
+        let out: Vec<Want> = []
+        // A path stays in the list, without its path, until its look arrives.
+        for w in mut v.wanted {
+            if w.path.len() > 0 {
+                out.push(w.clone())
+                w.path = []
+            }
+        }
+        out
+    }
+    for w in wanted { a.errands.push(Errand { lane: .Looks, job: .Look(w.clone()) }) }
+}
+
+priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys } {
+    match e.what {
+        .Tool => match e.a {
+            TOOL_BACK => a.go_back()
+            TOOL_FORWARD => a.go_forward()
+            TOOL_UP => a.go_up()
+            _ => a.refresh()
+        }
+        .Opened => a.open_selected()
+        .ColumnClicked => a.sort_by_column(e.a.to_u64())
+        .SelectionChanged => a.show_status()
+        .TabPicked => {
+            let to = Ui.send(a.f.tabs, TCM_GETCURSEL, 0, 0).to_u64()
+            if to == a.tabs.len() { a.open_tab(a.tabs[a.now].path.clone(), true) } else if to != a.now { a.switch_to(to) }
+        }
+        .BranchPicked => {
+            let node = e.a.to_u64()
+            // The first branch is the Quick access heading, which is no folder.
+            if node > 0 && node < a.nodes.len() && !model.same_path(a.nodes[node].path, a.tabs[a.now].path) { a.go(a.nodes[node].path.clone(), .Go, []) }
+        }
+        .BranchOpened => {
+            let node = e.a.to_u64()
+            if node < a.nodes.len() && !a.nodes[node].asked {
+                a.nodes[node].asked = true
+                a.errands.push(Errand { lane: .Trees, job: .Branch { node, path: a.nodes[node].path.clone(), hidden: a.hidden, system: a.system } })
+            }
+        }
+        .SplitMoved => a.drag_split(e.a.to_u32(), e.b.to_i32())
+        .Rescaled => {
+            a.f = std.hot.with_box<Frame, Frame>(a.state) { f => f }
+            a.f.rescale()
+            a.share_frame()
+            a.lay_out_now()
+        }
+        .Activated => {
+            if e.a == 0 { a.last_focus = Ui.focus() } else if a.last_focus != 0 { let _ = Ui.set_focus(a.last_focus) }
+        }
+        .SearchTyped | .ScopePicked | .Renamed | .MenuWanted => {}
+    }
+}
+
+/// Copies the frame to where the callback finds it.
+pub fn App.share_frame(a: App) {
+    let f = a.f
+    std.hot.with_box_mut<Frame, ()>(a.state) { mut shared => shared = f }
+}
+
+priv fn App.lay_out_now(a: App) needs { Ui } {
+    let r = Rect {}
+    let _ = Ui.client_rect(a.f.top, mut r)
+    a.f.lay_out(r.right, r.bottom)
+}
+
+priv fn App.drag_split(mut a: App, message: u32, x: i32) needs { Ui } {
+    if message == WM_LBUTTONDOWN {
+        a.dragging = true
+        let _ = Ui.capture(a.f.top)
+    }
+    if message == WM_LBUTTONUP && a.dragging {
+        a.dragging = false
+        let _ = Ui.release_capture()
+    }
+    if message == WM_MOUSEMOVE && a.dragging {
+        a.f.split = x * 96 / a.f.dpi
+        if a.f.split < 60 { a.f.split = 60 }
+        a.share_frame()
+        a.lay_out_now()
+    }
+}
+
+priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys } {
+    let columns = std.hot.with_box<View, Vec<model.Column>>(a.f.view) { v => v.columns.clone() }
+    if at >= columns.len() { return }
+    let column = columns[at]
+    let old = a.tabs[a.now].order
+    let order = model.Order { column, down: column is .Modified | .Size }
+    if old.column == column { order.down = !old.down }
+    if a.layout == .Some(.Found) { return }
+    a.tabs[a.now].order = order
+    let selected = a.selected_names()
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.listing.sort(order) }
+    a.show_listing(selected, 0)
+}
+
+// ---- search, for later ----
+
+priv fn App.clear_search(mut a: App) needs { Ui } {}
+
+priv fn App.restore_search(mut a: App, query: str, scope: i64) needs { Ui } {}
+
+// ---- keys and the mouse, before the controls see them ----
+
+priv fn held(key: i32) -> bool needs { Ui } { Ui.key_state(key) < 0 }
+
+/// Handles a key or click that means something to the whole window. Returns whether it did.
+pub fn App.before(mut a: App, m: Msg) -> bool needs { Ui, Sys } {
+    match m.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => a.key(m.hwnd, m.wparam)
+        WM_LBUTTONDOWN | WM_MBUTTONUP => {
+            if m.hwnd != a.f.tabs { return false }
+            a.click_tab((m.lparam & 0xFFFF).to_i32(), ((m.lparam >> 16) & 0xFFFF).to_i32(), m.message == WM_MBUTTONUP)
+        }
+        WM_XBUTTONUP => {
+            if (m.wparam >> 16) == 1 { a.go_back() } else { a.go_forward() }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Closes a tab when its cross was clicked, or anywhere on it with the middle button.
+priv fn App.click_tab(mut a: App, x: i32, y: i32, middle: bool) -> bool needs { Ui, Sys } {
+    let hit = TabHit { x, y }
+    let at = Ui.send_tab_hit(a.f.tabs, TCM_HITTEST, 0, mut hit)
+    if at < 0 || at.to_u64() >= a.tabs.len() { return false }
+    let r = Rect {}
+    let _ = Ui.send_rect(a.f.tabs, TCM_GETITEMRECT, at.to_u64(), mut r)
+    if !middle && x < r.right - a.f.px(24) { return false }
+    a.close_tab(at.to_u64())
+    true
+}
+
+priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { Ui, Sys } {
+    let ctrl = held(VK_CONTROL)
+    let shift = held(VK_SHIFT)
+    let alt = held(VK_MENU)
+    let list = on == a.f.list
+    let edit = on == a.f.address || on == a.f.search
+    // While a name is being edited, every key belongs to it.
+    if !list && !edit && on != a.f.tree && on != a.f.scope && on != a.f.top && on != a.f.tabs { return false }
+    if alt && !ctrl {
+        match key {
+            VK_LEFT => a.go_back()
+            VK_RIGHT => a.go_forward()
+            VK_UP => a.go_up()
+            68 => a.edit_address()
+            _ => return false
+        }
+        return true
+    }
+    if ctrl && !alt {
+        match key {
+            // T, W, L, F, E, H
+            84 => a.open_tab(a.tabs[a.now].path.clone(), true)
+            87 => a.close_tab(a.now)
+            76 => a.edit_address()
+            70 | 69 => a.edit_search()
+            72 => {
+                a.hidden = !a.hidden
+                a.refresh()
+            }
+            VK_TAB => a.switch_to((a.now + if shift { a.tabs.len() - 1 } else { 1 }) % a.tabs.len())
+            // 1 to 9
+            _ => {
+                if key >= 49 && key <= 57 && key - 49 < a.tabs.len() {
+                    if key - 49 != a.now { a.switch_to(key - 49) }
+                    return true
+                }
+                if list && key == 65 {
+                    a.set_row_state(-1, LVIS_SELECTED, LVIS_SELECTED)
+                    return true
+                }
+                return false
+            }
+        }
+        return true
+    }
+    match key {
+        VK_F5 => a.refresh()
+        VK_F3 => a.edit_search()
+        VK_F4 => a.edit_address()
+        VK_TAB => a.next_control(on, shift)
+        VK_RETURN => {
+            if on == a.f.address { a.go_typed() }
+            if on == a.f.search { a.enter_results() }
+            if list { a.open_selected() }
+            return list || edit
+        }
+        VK_ESCAPE => {
+            if !edit { return false }
+            if on == a.f.address { a.show_address() } else { let _ = Ui.set_text(a.f.search, winapi.wide("")) }
+            a.focus_list()
+        }
+        VK_DOWN => {
+            if on != a.f.search { return false }
+            a.enter_results()
+        }
+        VK_BACK => {
+            if !list { return false }
+            a.go_back()
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn App.edit_address(a: App) needs { Ui } {
+    let _ = Ui.set_focus(a.f.address)
+    let _ = Ui.send(a.f.address, EM_SETSEL, 0, -1)
+}
+
+priv fn App.edit_search(a: App) needs { Ui } {
+    let _ = Ui.set_focus(a.f.search)
+    let _ = Ui.send(a.f.search, EM_SETSEL, 0, -1)
+}
+
+/// Moves from the search box to the first result.
+priv fn App.enter_results(a: App) needs { Ui } {
+    if a.row_count() == 0 { return }
+    a.focus_list()
+    if a.next_row(-1, 2) < 0 { a.select_only(0) }
+}
+
+priv fn App.next_control(a: App, on: u64, back: bool) needs { Ui } {
+    let ring = [a.f.address, a.f.search, a.f.scope, a.f.tree, a.f.list]
+    let at: u64 = 4
+    for i in 0..5u64 { if ring[i] == on { at = i } }
+    let _ = Ui.set_focus(ring[(at + if back { 4 } else { 1 }) % 5])
+}
+
+// ---- keeping up to date ----
+
+/// Something in the folder on screen changed.
+pub fn App.folder_changed(mut a: App) needs { Ui } {
+    let _ = Ui.next_change(a.watch)
+    if a.stale_since == 0 { a.stale_since = std.perf.now_ns() }
+}
+
+/// Reads the folder again when it changed. Waits a moment so a burst of changes is read once, and
+/// longer for folders that take long to read.
+pub fn App.catch_up(mut a: App) needs { Ui } {
+    if a.stale_since == 0 || a.going is .Some(_) { return }
+    // Not while a name in it is being edited.
+    if Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0 { return }
+    if std.perf.now_ns() - a.stale_since < a.patience_ms() * MS { return }
+    a.refresh()
+}
+
+priv fn App.patience_ms(a: App) -> u64 { 80 + a.read_ms * 5 }
+
+/// How long the main loop may sleep.
+pub fn App.sleep_ms(a: App) -> u32 {
+    if a.stale_since != 0 { return 40 }
+    0xFFFF_FFFF
+}

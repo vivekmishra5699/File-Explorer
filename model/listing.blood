@@ -1,0 +1,146 @@
+/// The rows of a folder, of the list of drives, or of a search that walked folders.
+namespace model
+
+pub const ATTR_HIDDEN: u32 = 2
+pub const ATTR_SYSTEM: u32 = 4
+pub const ATTR_FOLDER: u32 = 16
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The files and folders in one folder.
+    Folder
+    /// The drives of this PC. A row's own folder is the drive, its size the drive's size and its
+    /// time the bytes free.
+    Drives
+    /// Files from many folders. Each row says which one it is from.
+    Results
+}
+
+@derive(Copy, Eq)
+pub enum Column { Name, Place, Modified, Type, Size, Total, Free }
+
+/// How rows are ordered.
+@derive(Copy, Eq)
+pub struct Order { column: Column = .Name, down: bool = false }
+
+@derive(Copy)
+pub struct Row {
+    name_at: u32
+    name_len: u32
+    /// The row's folder, when it isn't the listing's own.
+    place_at: u32 = 0
+    place_len: u32 = 0
+    attrs: u32 = 0
+    size: u64 = 0
+    /// Windows file time: 100 ns steps since 1601.
+    mtime: u64 = 0
+}
+
+pub struct Listing {
+    kind: Kind = .Folder
+    path: Vec<u8> = []
+    /// Every name and folder, one after another.
+    text: Vec<u8> = []
+    rows: Vec<Row> = []
+}
+
+pub fn Row.is_folder(r: Row) -> bool { (r.attrs & ATTR_FOLDER) != 0 }
+
+pub fn Listing.of(kind: Kind, path: [u8]) -> Listing { Listing { kind, path: path.to_vec() } }
+
+pub fn Listing.len(l: Listing) -> u64 { l.rows.len() }
+
+/// Adds a name to the text and says where it is.
+pub fn Listing.keep(mut l: Listing, bytes: [u8]) -> u32 {
+    let at = l.text.len().to_u32()
+    l.text.push_bytes(bytes)
+    at
+}
+
+pub fn Listing.add(mut l: Listing, name: [u8], attrs: u32, size: u64, mtime: u64) {
+    let at = l.keep(name)
+    l.rows.push(Row { name_at: at, name_len: name.len().to_u32(), attrs, size, mtime })
+}
+
+/// Adds a row from the folder whose path is at `place_at` in the text.
+pub fn Listing.add_from(mut l: Listing, place_at: u32, place_len: u32, name: [u8], attrs: u32, size: u64, mtime: u64) {
+    let at = l.keep(name)
+    l.rows.push(Row { name_at: at, name_len: name.len().to_u32(), place_at, place_len, attrs, size, mtime })
+}
+
+priv fn piece(text: [u8], at: u32, len: u32) -> [u8] from { text } { text[at.to_u64()..at.to_u64() + len.to_u64()] }
+
+pub fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { piece(l.text, l.rows[i].name_at, l.rows[i].name_len) }
+
+/// The folder a row is in.
+pub fn Listing.place(l: Listing, i: u64) -> [u8] from { l } {
+    if l.rows[i].place_len == 0 { l.path.view_of() } else { piece(l.text, l.rows[i].place_at, l.rows[i].place_len) }
+}
+
+pub fn Listing.path_of(l: Listing, i: u64) -> Vec<u8> {
+    if l.kind is .Drives { l.place(i).to_vec() } else { join(l.place(i), l.name(i)) }
+}
+
+/// Orders two extensions. Names without one come first.
+priv fn cmp_type(a: [u8], b: [u8]) -> Ordering { index.cmp_folded(ending(a), ending(b)) }
+
+priv fn ending(name: [u8]) -> [u8] from { name } {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return name[i + 1..name.len()] }
+    }
+    name[name.len()..name.len()]
+}
+
+/// Everything rows are compared by, wherever they come from.
+pub struct Sortable { folder: bool, size: u64, mtime: u64 }
+
+/// Orders two files by `by`. Folders stay above files either way round, and equal files are in
+/// name order.
+pub fn cmp_files(by: Order, a: Sortable, a_name: [u8], a_place: [u8], b: Sortable, b_name: [u8], b_place: [u8]) -> Ordering {
+    if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+    let c: Ordering = match by.column {
+        .Name => .Equal
+        .Place => index.cmp_natural(a_place, b_place)
+        .Modified | .Free => a.mtime.cmp(b.mtime)
+        .Size | .Total => a.size.cmp(b.size)
+        .Type => cmp_type(a_name, b_name)
+    }
+    if c == .Equal {
+        c = index.cmp_natural(a_name, b_name)
+        if by.column != .Name { return c }
+    }
+    if by.down { flip(c) } else { c }
+}
+
+priv fn flip(c: Ordering) -> Ordering { match c { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+
+pub fn Listing.sort(mut l: Listing, by: Order) {
+    let text: [u8] = l.text
+    let own: [u8] = l.path
+    l.rows.sort_by { a, b =>
+        cmp_files(
+            by
+            Sortable { folder: a.is_folder(), size: a.size, mtime: a.mtime }, piece(text, a.name_at, a.name_len), if a.place_len == 0 { own } else { piece(text, a.place_at, a.place_len) }
+            Sortable { folder: b.is_folder(), size: b.size, mtime: b.mtime }, piece(text, b.name_at, b.name_len), if b.place_len == 0 { own } else { piece(text, b.place_at, b.place_len) }
+        )
+    }
+}
+
+/// The first row at or after `from` whose name starts with `typed`, going round once.
+pub fn Listing.find_start(l: Listing, from: u64, typed: [u8]) -> Option<u64> {
+    let folded = index.fold_name(typed)
+    let n = l.rows.len()
+    for k in 0..n {
+        let i = (from + k) % n
+        if index.starts_with_folded(l.name(i), folded) { return .Some(i) }
+    }
+    .None
+}
+
+/// The row with this name, ignoring case.
+pub fn Listing.find_name(l: Listing, name: [u8]) -> Option<u64> {
+    for i in 0..l.rows.len() { if same_path(l.name(i), name) { return .Some(i) } }
+    .None
+}

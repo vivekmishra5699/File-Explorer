@@ -1,0 +1,105 @@
+/// Windows paths as bytes. Names can hold broken UTF-16, so paths are WTF-8 and not `str`.
+///
+/// The empty path is "This PC", the list of drives. A drive is `C:\`; every other folder has no
+/// backslash at its end.
+namespace model
+
+pub fn text_of(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+pub fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+pub fn is_drive(path: [u8]) -> bool { path.len() == 3 && path[1] == ':' && path[2] == '\\' }
+
+pub fn is_network(path: [u8]) -> bool { path.len() > 2 && path[0] == '\\' && path[1] == '\\' }
+
+pub fn join(folder: [u8], name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(folder.len() + name.len() + 1)
+    out.push_bytes(folder)
+    if folder.len() > 0 && folder[folder.len() - 1] != '\\' { out.push('\\') }
+    out.push_bytes(name)
+    out
+}
+
+/// Where the last part of a path starts.
+priv fn leaf_start(path: [u8]) -> u64 {
+    let i = path.len()
+    while i > 0 && path[i - 1] != '\\' { i -= 1 }
+    i
+}
+
+/// The last part of a path. A drive is its own last part.
+pub fn leaf(path: [u8]) -> [u8] from { path } { if is_drive(path) { path } else { path[leaf_start(path)..path.len()] } }
+
+/// The folder a path is in. A drive or network share is in "This PC", which is in nothing.
+pub fn parent(path: [u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 { return .None }
+    if is_drive(path) { return .Some([]) }
+    let at = leaf_start(path)
+    if is_network(path) {
+        let parts: u64 = 0
+        for b in path { if b == '\\' { parts += 1 } }
+        if parts <= 3 { return .Some([]) }
+    }
+    if at == 0 { return .Some([]) }
+    if at == 3 && path[1] == ':' { return .Some(path[0..3].to_vec()) }
+    .Some(path[0..at - 1].to_vec())
+}
+
+/// A typed path in its usual form: no quotes, backslashes only, none at the end.
+pub fn clean(typed: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let to = typed.len()
+    while from < to && (typed[from] == ' ' || typed[from] == '"') { from += 1 }
+    while to > from && (typed[to - 1] == ' ' || typed[to - 1] == '"') { to -= 1 }
+    for i in from..to {
+        let b = if typed[i] == '/' { '\\' } else { typed[i] }
+        // Two in a row mean something only at the start of a network path.
+        if b == '\\' && out.len() > 1 && out[out.len() - 1] == '\\' { continue }
+        out.push(b)
+    }
+    if out.len() == 2 && out[1] == ':' { out.push('\\') }
+    if out.len() >= 2 && out[1] == ':' && out[0] >= 'a' && out[0] <= 'z' { out[0] = out[0] - 32 }
+    while out.len() > 3 && out[out.len() - 1] == '\\' { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Two paths name the same folder, going by letters alone.
+pub fn same_path(a: [u8], b: [u8]) -> bool { a.len() == b.len() && index.cmp_folded(a, b) == .Equal }
+
+/// Where the extension's dot is, or the end of the name when it has none.
+pub fn stem_len(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return if i == 0 { name.len() } else { i } }
+    }
+    name.len()
+}
+
+/// The extension in lower case, without its dot.
+pub fn extension(name: [u8]) -> Vec<u8> {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return index.fold_ascii(name[i + 1..name.len()]) }
+    }
+    []
+}
+
+/// What a tab or the window is called while it shows `path`.
+pub fn title(path: [u8]) -> str {
+    if path.len() == 0 { return "This PC" }
+    text_of(leaf(path))
+}
+
+/// The path and every folder above it, outermost first.
+pub fn ancestors(path: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [path.to_vec()]
+    while parent(out[out.len() - 1]) is .Some(up) {
+        if up.len() == 0 { break }
+        out.push(up.clone())
+    }
+    out.reverse()
+    out
+}

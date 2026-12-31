@@ -1,0 +1,200 @@
+/// Work that may be slow, done away from the window: reading folders, looking up icons, starting
+/// programs. Each worker takes jobs from its own channel and posts a message when it has news.
+namespace app
+
+pub enum Job {
+    /// Reads a folder for the list.
+    List { serial: u64, path: Vec<u8>, order: model.Order, hidden: bool, system: bool }
+    /// Reads the folders in a folder for the tree.
+    Branch { node: u64, path: Vec<u8>, hidden: bool, system: bool }
+    /// Finds an icon and type name.
+    Look(Want)
+    /// Opens a file with its program.
+    Open { path: Vec<u8>, place: Vec<u8>, verb: str }
+    /// Reads a file so that Windows has it in memory.
+    Warm { path: str }
+}
+
+pub enum News {
+    /// `watch` is signalled when the folder changes; 0 when it can't be watched.
+    Listed { serial: u64, listing: model.Listing, error: u32, watch: u64, took_ms: u64 }
+    Branch { node: u64, names: Vec<Vec<u8>> }
+    Look { key: Vec<u8>, icon: i32, kind: str }
+    Failed { text: str }
+}
+
+const FIND_SIZE: u64 = 592
+const FIND_NAME: u64 = 44
+
+/// The name in a `WIN32_FIND_DATAW`.
+priv fn found_name(data: [u8]) -> Vec<u8> {
+    let units: Vec<u16> = Vec.with_capacity(64)
+    for i in 0..260u64 {
+        let u = std.bytes.load_u16_le(data, FIND_NAME + i * 2)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_wtf8(units)
+}
+
+/// Hidden files are left out unless `hidden`, and protected system files unless `system`.
+priv fn shows(attrs: u32, hidden: bool, system: bool) -> bool {
+    let is_hidden = (attrs & model.ATTR_HIDDEN) != 0
+    if is_hidden && (attrs & model.ATTR_SYSTEM) != 0 { return system }
+    hidden || !is_hidden
+}
+
+/// Reads one folder. The error is 0 when it worked.
+pub fn read_folder(path: [u8], hidden: bool, system: bool) -> (model.Listing, u32) needs { Sys, winapi.Kernel } {
+    let out = model.Listing.of(.Folder, path)
+    let data: Vec<u8> = Vec.filled(FIND_SIZE, 0)
+    // FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH
+    let h = Sys.find_first(wide_path(model.join(path, b"*")), 1, mut data, 0, 0, 2)
+    if h == winapi.INVALID_HANDLE {
+        let code = winapi.Kernel.last_error()
+        // An empty drive has no "." entry, so finding nothing isn't a failure.
+        return (move out, if code == 2 { 0 } else { code })
+    }
+    defer { let _ = winapi.Kernel.find_close(h) }
+    loop {
+        let attrs = std.bytes.load_u32_le(data, 0)
+        let dots = data[FIND_NAME] == '.' && (data[FIND_NAME + 2] == 0 || data[FIND_NAME + 2] == '.' && data[FIND_NAME + 4] == 0)
+        if !dots && shows(attrs, hidden, system) {
+            let size = (std.bytes.load_u32_le(data, 28).to_u64() << 32) | std.bytes.load_u32_le(data, 32).to_u64()
+            out.add(found_name(data), attrs, size, std.bytes.load_u64_le(data, 20))
+        }
+        if winapi.Kernel.find_next(h, mut data) == 0 { break }
+    }
+    (move out, 0)
+}
+
+/// The drives of this PC.
+pub fn read_drives() -> model.Listing needs { Sys, winapi.Kernel } {
+    let out = model.Listing.of(.Drives, [])
+    for letter in winapi.drive_letters({ kind => kind > 1 }) {
+        let root = model.bytes_of(winapi.drive_root(letter))
+        let mine: u64 = 0
+        let total: u64 = 0
+        let free: u64 = 0
+        let _ = Sys.free_space(wide_name(root), mut mine, mut total, mut free)
+        let at = out.keep(root)
+        out.add_from(at, 3, drive_title(letter), model.ATTR_FOLDER, total, free)
+    }
+    out
+}
+
+/// What Windows calls a drive, such as `Local Disk (C:)`.
+priv fn drive_title(letter: u8) -> Vec<u8> needs { Sys } {
+    let info: Vec<u8> = Vec.filled(LOOK_SIZE, 0)
+    // SHGFI_DISPLAYNAME
+    let _ = Sys.file_look(winapi.wide(winapi.drive_root(letter)), 0, mut info, LOOK_SIZE.to_u32(), 0x200)
+    let name = look_text(info, 16, 260)
+    if name.len() == 0 { model.bytes_of(winapi.drive_root(letter)) } else { name }
+}
+
+const LOOK_SIZE: u64 = 696
+
+/// Text inside a `SHFILEINFOW`.
+priv fn look_text(info: [u8], at: u64, room: u64) -> Vec<u8> {
+    let units: Vec<u16> = []
+    for i in 0..room {
+        let u = std.bytes.load_u16_le(info, at + i * 2)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_wtf8(units)
+}
+
+/// The small icon's place in the system's icon list, and the type name.
+pub fn read_look(path: [u8], attrs: u32, by_type: bool) -> (i32, str) needs { Sys } {
+    let info: Vec<u8> = Vec.filled(LOOK_SIZE, 0)
+    // SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_TYPENAME, and SHGFI_USEFILEATTRIBUTES by type
+    let how: u32 = if by_type { 0x4411 } else { 0x4401 }
+    if Sys.file_look(wide_name(path), attrs, mut info, LOOK_SIZE.to_u32(), how) == 0 && !by_type {
+        let _ = Sys.file_look(wide_name(path), attrs, mut info, LOOK_SIZE.to_u32(), 0x4411)
+    }
+    (std.bytes.load_u32_le(info, 8).to_i32(), model.text_of(look_text(info, 536, 80)))
+}
+
+/// Everything the workers share with the window.
+@derive(Copy)
+pub struct Desk { hwnd: u64 }
+
+priv fn tell(desk: Desk, news: std.sync.Channel<News>, move item: News) needs { Sys } {
+    let _ = news.try_send(move item)
+    let _ = Sys.post(desk.hwnd, WM_NEWS, 0, 0)
+}
+
+/// Runs until its channel is closed.
+pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { Sys, winapi.Kernel } {
+    // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    let _ = Sys.com_start(0, 6)
+    loop {
+        match move try jobs.recv() {
+            .Ok(j) => do_job(desk, news, move j)
+            .Err(_) => break
+        }
+    }
+    Sys.com_stop()
+}
+
+priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { Sys, winapi.Kernel } {
+    match move j {
+        .List { serial, path, order, hidden, system } => {
+            let begun = std.perf.now_ns()
+            if path.len() == 0 {
+                tell(desk, news, .Listed { serial, listing: read_drives(), error: 0, watch: 0, took_ms: 0 })
+                return
+            }
+            // Watch first, so nothing that changes while the folder is being read is missed.
+            let watch = Sys.watch_folder(wide_path(path), 0, 0x1F)
+            if watch == winapi.INVALID_HANDLE { watch = 0 }
+            let (listing, error) = read_folder(path, hidden, system)
+            listing.sort(order)
+            tell(desk, news, .Listed { serial, listing: move listing, error, watch, took_ms: (std.perf.now_ns() - begun) / 1_000_000 })
+        }
+        .Branch { node, path, hidden, system } => {
+            let (listing, _) = read_folder(path, hidden, system)
+            listing.sort(model.Order {})
+            let names: Vec<Vec<u8>> = []
+            for i in 0..listing.len() { if listing.rows[i].is_folder() { names.push(listing.name(i).to_vec()) } }
+            tell(desk, news, .Branch { node, names: move names })
+        }
+        .Look(w) => {
+            let (icon, kind) = read_look(w.path, w.attrs, w.by_type)
+            tell(desk, news, .Look { key: w.key.clone(), icon, kind })
+        }
+        .Open { path, place, verb } => open_file(desk, news, path, place, verb)
+        .Warm { path } => warm(path)
+    }
+}
+
+priv fn open_file(desk: Desk, news: std.sync.Channel<News>, path: Vec<u8>, place: Vec<u8>, verb: str) needs { Sys, winapi.Kernel } {
+    let file = pin(wide_name(path))
+    let folder = pin(wide_name(place))
+    let word = if verb.is_empty() { 0 } else { pin(winapi.wide(verb)) }
+    defer {
+        unpin(file)
+        unpin(folder)
+        unpin(word)
+    }
+    // SEE_MASK_NOASYNC | SEE_MASK_INVOKEIDLIST for verbs such as "properties"
+    let run = ShellRun { mask: if word == 0 { 0x100 } else { 0x10C }, hwnd: desk.hwnd, verb: word, file, folder }
+    if Sys.run(mut run) != 0 { return }
+    let code = winapi.Kernel.last_error()
+    // Closing the "open with" or permission question is an answer, not a failure.
+    if code == 1223 { return }
+    tell(desk, news, .Failed("${model.text_of(model.leaf(path))} can't be opened.\n\n${error_text(code)}"))
+}
+
+priv fn warm(path: str) needs { winapi.Kernel } {
+    let h = match try winapi.open_file(path, winapi.GENERIC_READ, winapi.SHARE_ALL, winapi.OPEN_EXISTING, 0) { .Ok(h) => h, .Err(_) => return }
+    defer { let _ = winapi.Kernel.close(h) }
+    let block: Vec<u8> = Vec.filled(1024 * 1024, 0)
+    let at: u64 = 0
+    loop {
+        let got = (try winapi.read_at(h, at, mut block)).ok() ?? 0
+        if got == 0 { return }
+        at += got
+    }
+}
