@@ -1,5 +1,6 @@
-/// `fx [FOLDER]` opens the explorer window at a folder. `--index FOLDER` uses another index than the
-/// installed one. `--bench-ui FILE` times the window and writes the result to FILE.
+/// `fx [FOLDER]` opens the explorer window at a folder. `--quick` starts in the background with only
+/// quick search ready. `--index FOLDER` uses another index than the installed one. `--bench-ui FILE`
+/// times the window and writes the result to FILE.
 namespace app
 
 const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
@@ -8,6 +9,8 @@ const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
 pub fn main() needs { std.sys.Env, std.sys.Fs } {
     let options = read_options(std.os.args())
     provide { std.Unsafe, Ui, Sys, Com, Paint, Smooth, winapi.Kernel, std.tasks.PoolTasks } {
+        // A copy that rests in the background shows the folder faster than a new one.
+        if options.plain && hand_over(options.folder) { return }
         let _ = Sys.ole_start(0)
         let controls = modern_controls()
         let f = Frame {
@@ -22,13 +25,16 @@ pub fn main() needs { std.sys.Env, std.sys.Fs } {
         a.f.ready_paint(controls)
         a.share_frame()
         let _ = Ui.place(f.top, 0, 0, 0, f.px(1180), f.px(740), 0x16)
+        a.stay = options.quick
+        a.resting = options.quick
         a.fill_tree()
         a.open_tab(options.folder, true)
         run(mut a)
     }
 }
 
-priv struct Options { folder: Vec<u8> = [], index: str = INDEX_FOLDER, timing: str = "" }
+/// `plain` is a start without any options.
+priv struct Options { folder: Vec<u8> = [], index: str = INDEX_FOLDER, timing: str = "", quick: bool = false, plain: bool = true }
 
 priv fn read_options(args: Vec<str>) -> Options {
     let o = Options {}
@@ -37,9 +43,13 @@ priv fn read_options(args: Vec<str>) -> Options {
         if args[i] == "--index" && i + 1 < args.len() {
             i += 1
             o.index = args[i].clone()
+            o.plain = false
         } else if args[i] == "--bench-ui" && i + 1 < args.len() {
             i += 1
             o.timing = args[i].clone()
+            o.plain = false
+        } else if args[i] == "--quick" {
+            o.quick = true
         } else {
             o.folder = model.clean(model.bytes_of(args[i]))
         }
@@ -88,13 +98,14 @@ priv fn use_icons(mut a: App) needs { Ui, Sys } {
 }
 
 /// Runs the workers and the window until it is closed.
-priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
+priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, Smooth, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
     let desk = Desk { hwnd: a.f.top }
     let folders: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let trees: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let looks: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let shell: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let files: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let quick: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let quests: std.sync.Channel<Quest> = std.sync.Channel.new(0)
     // The search through folders that is wanted now. The threads look at it to know when to stop.
     let current = std.sync.Atomic.new<u64>(0)
@@ -108,8 +119,9 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, 
         let w5 = fork { work(desk, files, news) }
         let w6 = fork { work(desk, files, news) }
         let w7 = fork { seek_work(desk, quests, news, current) }
+        let w8 = fork { work(desk, quick, news) }
         // SW_SHOWNORMAL
-        let _ = Ui.show(a.f.top, 1)
+        if a.resting { a.show_tray(true) } else { let _ = Ui.show(a.f.top, 1) }
         if a.timing is .Some(t) { a.timing = .Some(Timing { file: t.file.clone(), shown: age_ms() }) }
         let open = true
         while open {
@@ -121,8 +133,10 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, 
                 }
             }
             a.catch_up()
+            a.catch_up_hits()
             a.follow_names()
             a.settle()
+            a.tend_quick()
             if a.time_start() { a.bench_ui() }
             current.store(a.seek.serial, .Relaxed)
             if a.due_seek() is .Some(q) { let _ = quests.try_send(q.clone()) }
@@ -135,6 +149,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, 
                     .Looks => { let _ = looks.try_send(e.job.clone()) }
                     .Shell => { let _ = shell.try_send(e.job.clone()) }
                     .Files => { let _ = files.try_send(e.job.clone()) }
+                    .Quick => { let _ = quick.try_send(e.job.clone()) }
                 }
             }
         }
@@ -143,6 +158,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, 
         std.sync.Channel.close(looks)
         std.sync.Channel.close(shell)
         std.sync.Channel.close(files)
+        std.sync.Channel.close(quick)
         current.store(0, .Relaxed)
         std.sync.Channel.close(quests)
         w1.join_ok()
@@ -152,12 +168,14 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, 
         w5.join_ok()
         w6.join_ok()
         w7.join_ok()
+        w8.join_ok()
     }
     std.sync.Channel.release(move folders)
     std.sync.Channel.release(move trees)
     std.sync.Channel.release(move looks)
     std.sync.Channel.release(move shell)
     std.sync.Channel.release(move files)
+    std.sync.Channel.release(move quick)
     std.sync.Channel.release(move quests)
     std.sync.Channel.release(move news)
 }

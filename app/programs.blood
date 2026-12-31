@@ -1,0 +1,42 @@
+/// The programs in the Start menu, as Windows itself lists them.
+namespace app
+
+/// `id` is what Windows calls it: opening `shell:AppsFolder\ID` starts it.
+pub struct Program { id: Vec<u8>, name: Vec<u8>, icon: i32 = -1 }
+
+pub const PROGRAMS_PLACE: str = r"shell:AppsFolder\"
+
+/// All of them, without their icons.
+pub fn list_programs() -> Vec<Program> needs { std.Unsafe, Sys, Com } {
+    let out: Vec<Program> = []
+    let folder = shell_item(b"shell:AppsFolder")
+    if folder == 0 { return out }
+    defer { let_go(folder) }
+    let list: u64 = 0
+    if Com.bind_to(slot(folder, 3), folder, 0, BHID_ITEMS, IID_ITEMS, mut list) != 0 { return out }
+    defer { let_go(list) }
+    loop {
+        let item: u64 = 0
+        if Com.next_item(slot(list, 3), list, 1, mut item, 0) != 0 || item == 0 { break }
+        // SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING
+        let name = item_text(item, 0)
+        let id = item_text(item, 0x8001_8001)
+        let_go(item)
+        if name.len() > 0 && id.len() > 0 { out.push(Program { id, name }) }
+    }
+    out
+}
+
+/// Where the icon of a program is among the system's icons, or below 0.
+pub fn program_icon(id: Vec<u8>) -> i32 needs { Sys } {
+    let place = model.bytes_of(PROGRAMS_PLACE)
+    place.append_copy(id)
+    let at: u64 = 0
+    let attrs: u32 = 0
+    if Sys.parse_name(wide_name(place), 0, mut at, 0, mut attrs) != 0 { return -1 }
+    let info: Vec<u8> = Vec.filled(696, 0)
+    // SHGFI_PIDL | SHGFI_SYSICONINDEX
+    let ok = Sys.id_look(at, 0, mut info, 696, 0x4008) != 0
+    Sys.com_free(at)
+    if ok { std.bytes.load_u32_le(info, 8).to_i32() } else { -1 }
+}

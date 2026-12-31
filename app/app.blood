@@ -31,7 +31,7 @@ pub struct Tab {
 pub struct Node { path: Vec<u8>, title: str, item: u64, under: u64, asked: bool = false, grown: bool = false }
 
 @derive(Copy, Eq)
-pub enum Lane { Folders, Trees, Looks, Shell, Files }
+pub enum Lane { Folders, Trees, Looks, Shell, Files, Quick }
 
 pub struct Errand { lane: Lane, job: Job }
 
@@ -76,6 +76,9 @@ pub struct App {
     closing: bool = false
     /// Open the selected name for editing when the folder has been read.
     edit_next: bool = false
+    /// The file or folder whose name is open for editing, or was last. Never its row: by the time a
+    /// name has been typed, another file can be in that row.
+    naming: Vec<u8> = []
     /// Until when a file that shows up is taken for one made from the "New" menu, or 0.
     new_until: u64 = 0
     clipboard_seen: u32 = 0
@@ -83,6 +86,14 @@ pub struct App {
     cut_pasted: u32 = 0
     names: Names
     seek: Seeking
+    /// Quick search: its state, its window, and the handle of what that window's callback finds.
+    quick: Quick = Quick {}
+    q: Frame = Frame {}
+    q_state: u64 = 0
+    /// The program stays in the background when its window is closed.
+    stay: bool = false
+    /// It is there now, with its window hidden.
+    resting: bool = false
     /// Set while the window times itself.
     timing: Option<Timing> = .None
 }
@@ -386,11 +397,21 @@ pub fn App.complain(a: App, text: str) needs { Ui } {
 
 /// Starts reading a folder. The list changes when it has been read.
 pub fn App.go(mut a: App, path: [u8], step: Step, select: Vec<Vec<u8>>) needs { Ui } {
+    if step != .Stay { a.finish_naming() }
+    // Reading the folder once more doesn't forget the new folder whose name is about to open.
+    let chosen = select.clone()
+    let same = false
+    if a.edit_next && step == .Stay && a.going is .Some(g) {
+        if g.step == .Stay && g.tab == a.tabs[a.now].id && model.same_path(g.path, path) {
+            chosen = g.select.clone()
+            same = true
+        }
+    }
+    a.edit_next = same
     a.serial += 1
     let tab = a.tabs[a.now].id
     let order = a.tabs[a.now].order
-    a.going = .Some(Going { serial: a.serial, tab, path: path.to_vec(), step, select: select.clone() })
-    a.edit_next = false
+    a.going = .Some(Going { serial: a.serial, tab, path: path.to_vec(), step, select: chosen })
     a.errands.push(Errand { lane: .Folders, job: .List { serial: a.serial, path: path.to_vec(), order, hidden: a.hidden, system: a.system } })
 }
 
@@ -461,6 +482,13 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     let select: Vec<Vec<u8>> = []
     let scroll: i64 = 0
     let front = t == a.now
+    if front && g.step == .Stay && a.name_open() {
+        // Someone is typing a name in this list. It is read again when they are done.
+        if watch != 0 { let _ = Ui.close_change(watch) }
+        a.stale_since = std.perf.now_ns()
+        a.edit_next = false
+        return
+    }
     let here = a.stop_here(t)
     // The search to come back to, for Back and Forward.
     let then = Stop { path: [] }
@@ -566,7 +594,7 @@ pub fn App.set_scope(mut a: App, scope: i64) {
 pub fn App.show_place(mut a: App) needs { Ui, Sys } {
     a.show_address()
     a.bar_stale = true
-    let _ = Ui.set_text(a.f.top, winapi.wide("${model.title(a.tabs[a.now].path)} - Fast Explorer"))
+    let _ = Ui.set_text(a.f.top, winapi.wide(a.window_title()))
     a.show_in_tree()
 }
 
@@ -685,6 +713,7 @@ pub fn App.open_tab(mut a: App, path: Vec<u8>, front: bool) needs { Ui, Sys } {
 /// Puts another tab in front.
 pub fn App.switch_to(mut a: App, to: u64) needs { Ui, Sys } {
     if to >= a.tabs.len() { return }
+    a.finish_naming()
     if to != a.now {
         let old = a.now
         a.tabs[old].selected = a.selected_names()
@@ -882,7 +911,7 @@ priv fn App.show_in_tree(a: App) needs { Ui } {
 
 // ---- news from the workers ----
 
-pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
+pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
     match move n {
         .Listed { serial, listing, error, watch, took_ms } => a.arrive(serial, move listing, error, watch, took_ms)
         .Branch { node, names } => a.grow_branch(node, names)
@@ -897,6 +926,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
             v.looks.insert(key.clone(), Look { icon, kind: kind.clone() })
             v.wanted.retain { w => w.key != key }
             a.put_view(move v)
+            a.quick_look(key, icon, kind)
             for t in a.tabs { if t.path == key { a.bar_stale = true } }
             let top = Ui.send(a.f.list, LVM_GETTOPINDEX, 0, 0)
             let page = Ui.send(a.f.list, LVM_GETCOUNTPERPAGE, 0, 0)
@@ -904,7 +934,10 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
         }
         .Failed { text } => a.complain(text)
         .Found { serial, got, done } => a.sought(serial, got, done)
-        .Letters { generation, letters } => a.learn_letters(generation, move letters)
+        .Letters { generation, letters, noise } => a.learn_letters(generation, move letters, move noise)
+        .Programs { list } => a.learn_programs(list)
+        .Recalled { data } => a.learn_recent(data)
+        .Gone { paths } => a.forget_gone(paths)
         .Operated { op, outcome, undoing } => {
             a.operated(op, outcome, undoing)
             if a.closing && a.busy == 0 { let _ = Ui.destroy(a.f.top) }
@@ -982,22 +1015,22 @@ priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, Paint
             let shown = std.hot.with_box<Bar, bool>(a.f.bar) { b => b.query }
             if shown != query { a.bar_stale = true }
         }
-        .NameOpened => a.mark_stem(e.a.to_u64())
-        .Renamed => a.renamed(e.a.to_u64(), e.text)
+        .NameOpened => a.name_opened(e.a.to_u64())
+        .Renamed => a.renamed(e.text)
         .MenuWanted => a.menu_wanted(e.a.to_u64(), e.b.to_i32(), e.c.to_i32())
         .CloseWanted => a.close_window()
+        .QuickWanted => a.toggle_quick()
+        .QuickTyped => a.quick_typed()
+        .QuickLeft => a.close_quick(false)
+        .QuickMouse => a.quick_mouse(e.a.to_u32(), e.b.to_i32(), e.c.to_i32())
+        .Tray => a.tray_used(e.a.to_u32())
+        .TrayLost => { if a.stay { a.show_tray(true) } }
+        .HandedOver => a.bring_up(e.text.clone())
     }
 }
 
-/// Closes the window. While files are still being copied it only hides, and closes after.
-pub fn App.close_window(mut a: App) needs { Ui } {
-    if a.busy > 0 {
-        a.closing = true
-        let _ = Ui.show(a.f.top, 0)
-    } else {
-        let _ = Ui.destroy(a.f.top)
-    }
-}
+/// Closes the window, which ends the program unless it stays in the background.
+pub fn App.close_window(mut a: App) needs { Ui, Sys } { if a.stay { a.rest() } else { a.leave() } }
 
 /// Copies the frame to where the callback finds it.
 pub fn App.share_frame(a: App) {
@@ -1015,6 +1048,8 @@ priv fn App.lay_out_now(a: App) needs { Ui, Paint } {
 priv fn App.press(mut a: App, spot: i64, middle: bool) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks } {
     let on = std.hot.with_box<Bar, bool>(a.f.bar) { b => b.enabled(spot) }
     if !on { return }
+    // A click on the bar doesn't take the keyboard, so a name could still be open.
+    a.finish_naming()
     if spot >= SPOT_CRUMB {
         let path = a.tabs[a.now].path.clone()
         let n = (spot - SPOT_CRUMB).to_u64()
@@ -1079,6 +1114,7 @@ pub fn App.change_look(mut a: App) needs { Ui, Sys, Paint } {
     a.f.look = look
     a.f.wear_look()
     a.share_frame()
+    a.dress_quick()
     a.bar_stale = true
     for h in [a.f.top, a.f.list, a.f.head, a.f.tree, a.f.address, a.f.search, a.f.status, a.f.note] { let _ = Ui.invalidate(h, 0, 1) }
 }
@@ -1123,6 +1159,7 @@ priv fn held(key: i32) -> bool needs { Ui } { Ui.key_state(key) < 0 }
 
 /// Handles a key or click that means something to the whole window. Returns whether it did.
 pub fn App.before(mut a: App, m: Msg) -> bool needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
+    if a.quick.open && (m.hwnd == a.q.search || m.hwnd == a.q.top) { return a.before_quick(m) }
     match m.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => a.key(m.hwnd, m.wparam)
         WM_XBUTTONUP => {
@@ -1277,7 +1314,7 @@ pub fn App.folder_changed(mut a: App) needs { Ui } {
 pub fn App.catch_up(mut a: App) needs { Ui } {
     if a.stale_since == 0 || a.going is .Some(_) { return }
     // Not while a name in it is being edited.
-    if Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0 { return }
+    if a.name_open() { return }
     if std.perf.now_ns() - a.stale_since < a.patience_ms() * MS { return }
     a.refresh()
 }

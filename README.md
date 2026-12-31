@@ -10,13 +10,36 @@ experimental language from Anomaly.
 
 - **Search by name on every key press**, on all drives or in one folder. Several words can come in
   any order, `"quoted text"` is one word, and `*` and `?` match whole names (`*.pdf`).
+- **Quick search** opens over any program with Alt+Space. It finds apps, files, folders and Windows
+  settings, and works out sums. See below.
 - **Search inside files** in the open folder. Results appear as they are found.
-- **Browse** with tabs, a folder tree, an address bar, sorting, and back, forward and up.
+- **Browse** with tabs, a folder tree, a path you can click on or type in, and sorting.
 - **Copy, cut, paste, rename, delete and undo**, with the usual Windows progress and conflict
   windows and the Recycle Bin. Copy and paste also work to and from File Explorer.
 - **The normal right-click menu**, with the entries other programs add to it.
 
-New, renamed and deleted files show up in searches within a second.
+New, renamed and deleted files show up in searches within a second. The window is light or dark, as
+Windows is set or as you choose under **… > Look**.
+
+## Quick search
+
+![Quick search open with the word "notepad" typed in](docs/quick.png)
+
+Press **Alt+Space** and type. The best match is marked, and Enter opens it.
+
+- Apps come first, then files and folders you are likely to mean. Those deep inside Windows, program
+  folders or caches come last.
+- `vsc` finds Visual Studio Code: the first letters of a name's words are enough for apps.
+- `18% of 2,500`, `12*(3+4)` or `sqrt(2)` shows the answer, and Enter copies it.
+- What you open often moves up, and the last things you opened are there before you type.
+
+The shortcut works while an explorer window is open. To have it all the time, turn on **… > Keep quick
+search ready in the background**. Fast Explorer then starts with Windows and stays next to the clock
+when you close its window. It uses about 110 MB of memory there and next to no processor time.
+
+Alt+Space normally opens the menu of the window in front, which it can't do while quick search has the
+shortcut. When another program already has Alt+Space, quick search takes Ctrl+Alt+Space, or else
+Ctrl+Shift+Space. The **…** menu shows which one works.
 
 ## Speed
 
@@ -75,6 +98,17 @@ Without the index the explorer still works. Searches then go through the folders
 | Ctrl+H | Show or hide hidden files |
 | F5 | Refresh |
 
+In quick search:
+
+| Key | |
+|---|---|
+| Up, Down, Page Up, Page Down | Mark another row |
+| Enter | Open it, or copy the answer of a sum |
+| Ctrl+Enter | Show it in its folder |
+| Ctrl+C | Copy its path |
+| Delete, before anything is typed | Take it off the list of things you opened |
+| Esc, or Alt+Space again | Close |
+
 ## How it works
 
 There are two programs, so that the window, and every file you open from it, never runs as
@@ -89,12 +123,13 @@ administrator.
 
 **Privacy:** the index holds the names, sizes and dates of all files, also of those in folders you
 can't open. It doesn't hold their contents. Only the account that installed it and administrators
-can read it. Nothing is sent anywhere.
+can read it. Quick search keeps a list of the last 200 things you opened with it in
+`%LOCALAPPDATA%\Fast Explorer\recent.txt`, which you can delete. Nothing is sent anywhere.
 
 | Folder | |
 |---|---|
 | `index/` | File table, index format, changes and search. No Windows calls, so its tests run anywhere. |
-| `model/` | Folder rows, sorting and paths |
+| `model/` | Folder rows, sorting, paths, sums and what was opened before |
 | `winapi/` | Windows declarations both programs use |
 | `indexer/` | `fx-indexer.exe` |
 | `app/` | `fx.exe` |

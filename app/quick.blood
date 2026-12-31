@@ -1,0 +1,574 @@
+/// Quick search: a window that opens over everything with a shortcut and finds programs, files,
+/// folders and settings, and works out sums. This file decides what is in it and what its keys do.
+namespace app
+
+/// What a row of quick search stands for.
+pub enum Find {
+    Program(Vec<u8>)
+    File(Vec<u8>)
+    Folder(Vec<u8>)
+    /// A page of Windows' settings.
+    Page(Vec<u8>)
+    Answer(str)
+    /// Every file that was found, in the explorer window.
+    All
+}
+
+pub struct Quick {
+    /// The window has been made.
+    made: bool = false
+    open: bool = false
+    /// Which of `SHORTCUTS` works, counted from 1, or 0.
+    shortcut: u64 = 0
+    /// Held by the one running copy of this program that has the shortcut.
+    guard: u64 = 0
+    mine: bool = false
+    next_try: u64 = 0
+    programs: Vec<Program> = []
+    programs_at: u64 = 0
+    recent: Vec<model.Recent> = []
+    /// What the rows stand for.
+    finds: Vec<Find> = []
+    /// The files found last, and what for, to look only among them when a letter is added.
+    found: Vec<u32> = []
+    spare: Vec<u32> = []
+    asked: Option<Asked> = .None
+    generation: u64 = 0
+    /// The window that was in front before.
+    before: u64 = 0
+    /// Where the mouse was seen last, to tell a move from a window that opens under it.
+    mouse: Point = Point {}
+}
+
+/// A shortcut: MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, each with the space bar.
+const SHORTCUTS: [(u32, str); 3] = [(1, "Alt+Space"), (3, "Ctrl+Alt+Space"), (6, "Ctrl+Shift+Space")]
+
+const TRY_EVERY: u64 = 3000 * MS
+const PROGRAMS_EVERY: u64 = 300_000 * MS
+/// Files that are picked out, and rows there are at most.
+const QUICK_FILES: u64 = 40
+/// How many places a program is ahead of a file with a name that fits as well.
+const PROGRAM_LEAD: i64 = 35
+const PAGE_LEAD: i64 = 8
+
+priv struct Pick { score: i64, find: Find, row: QuickRow }
+
+/// The keys that open quick search, or nothing when none works.
+pub fn Quick.keys(q: Quick) -> str { if q.shortcut == 0 { "" } else { SHORTCUTS[q.shortcut - 1].1.clone() } }
+
+priv fn time_now() -> u64 needs { winapi.Kernel } {
+    let t: u64 = 0
+    winapi.Kernel.file_time_now(mut t)
+    t
+}
+
+/// Where the list of what was opened is kept.
+priv fn recent_file() -> str needs { Sys } {
+    let room: Vec<u16> = Vec.filled(1024, 0)
+    let _ = Sys.expand(winapi.wide(r"%LOCALAPPDATA%\Fast Explorer\recent.txt"), mut room, 1024)
+    winapi.narrow(room)
+}
+
+// ---- having it ready ----
+
+/// Makes the window once the explorer itself is ready, and sees to it that one running copy of the
+/// program has the shortcut.
+pub fn App.tend_quick(mut a: App) needs { std.Unsafe, Ui, Sys, Paint, Smooth, winapi.Kernel } {
+    let now = std.perf.now_ns()
+    if !a.quick.made {
+        if a.going is .Some(_) { return }
+        a.quick.made = true
+        let (f, state) = make_quick(a.f)
+        a.q = f
+        a.q_state = state
+        a.quick.guard = Sys.mutex(0, 0, winapi.wide(r"Local\FastExplorer.Quick"))
+        a.errands.push(Errand { lane: .Quick, job: .Recall { path: recent_file() } })
+    }
+    if a.quick.shortcut != 0 || now < a.quick.next_try { return }
+    a.quick.next_try = now + TRY_EVERY
+    if !a.quick.mine {
+        // WAIT_OBJECT_0, or WAIT_ABANDONED when the copy that had it is gone
+        let got = winapi.Kernel.wait(a.quick.guard, 0)
+        if got != 0 && got != 0x80 { return }
+        a.quick.mine = true
+    }
+    a.read_programs()
+    for i in 0..SHORTCUTS.len() {
+        // MOD_NOREPEAT, VK_SPACE
+        if Ui.hot_key(a.f.top, 1, SHORTCUTS[i].0 | 0x4000, 0x20) != 0 {
+            a.quick.shortcut = i + 1
+            return
+        }
+    }
+}
+
+/// Has the list of programs read when it is old or there is none.
+priv fn App.read_programs(mut a: App) {
+    let now = std.perf.now_ns()
+    if a.quick.programs_at != 0 && now - a.quick.programs_at < PROGRAMS_EVERY { return }
+    a.quick.programs_at = now
+    a.errands.push(Errand { lane: .Quick, job: .Programs })
+}
+
+/// The programs have been read, without their icons at first.
+pub fn App.learn_programs(mut a: App, list: Vec<Program>) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    // Icons seen before stay until the new ones are there.
+    let icons: Map<Vec<u8>, i32> = Map.new()
+    for p in a.quick.programs { if p.icon >= 0 { icons.insert(p.id.clone(), p.icon) } }
+    a.quick.programs = list.clone()
+    for p in mut a.quick.programs { if p.icon < 0 { p.icon = icons.get(p.id) ?? -1 } }
+    if a.quick.open { a.fill_quick(true) }
+}
+
+pub fn App.learn_recent(mut a: App, data: Vec<u8>) { if a.quick.recent.len() == 0 { a.quick.recent = model.read_recents(data) } }
+
+/// Files that were opened before and don't exist any more.
+pub fn App.forget_gone(mut a: App, paths: Vec<Vec<u8>>) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    a.quick.recent.retain { r => !(r.kind == model.RECENT_FILE || r.kind == model.RECENT_FOLDER) || !paths.contains(r.target) }
+    if a.quick.open { a.fill_quick(true) }
+}
+
+/// An icon and type name that were wanted have arrived.
+pub fn App.quick_look(a: App, key: Vec<u8>, icon: i32, kind: str) needs { Ui } {
+    if !a.quick.open { return }
+    std.hot.with_box_mut<QuickView, ()>(a.q.quick) { mut v =>
+        for r in mut v.rows {
+            if r.look != key { continue }
+            r.icon = icon
+            if r.kind != "Folder" { r.kind = kind.clone() }
+        }
+    }
+    let _ = Ui.invalidate(a.q.top, 0, 0)
+}
+
+// ---- opening and closing ----
+
+pub fn App.toggle_quick(mut a: App) needs { Ui, Sys, Paint, winapi.Kernel, std.tasks.Tasks } {
+    if a.quick.open { a.close_quick(true) } else { a.open_quick() }
+}
+
+pub fn App.open_quick(mut a: App) needs { Ui, Sys, Paint, winapi.Kernel, std.tasks.Tasks } {
+    if !a.quick.made { return }
+    a.quick.before = Ui.front()
+    a.quick.open = true
+    // What changed on disk in the meantime is read right after.
+    a.names.next_look = 0
+    a.read_programs()
+    let places = [r.target.clone() for r in a.quick.recent if (r.kind == model.RECENT_FILE || r.kind == model.RECENT_FOLDER) && !model.is_network(r.target)]
+    if places.len() > 0 { a.errands.push(Errand { lane: .Quick, job: .Check { paths: places } }) }
+
+    // On the screen with the mouse, MONITOR_DEFAULTTONEAREST.
+    let _ = Ui.cursor_at(mut a.quick.mouse)
+    let info = ScreenInfo {}
+    let _ = Ui.screen_info(Ui.screen_at(a.quick.mouse.packed(), 2), mut info)
+    // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    let _ = Ui.place(a.q.top, 0, info.free.left + 10, info.free.top + 10, 0, 0, 0x15)
+    let dpi = Ui.dpi(a.q.top).to_i32()
+    if dpi != a.q.dpi {
+        a.q.dpi = dpi
+        a.q.rescale()
+        a.q.wear_quick()
+        a.share_quick()
+    }
+    let _ = Ui.set_text(a.q.search, winapi.wide(""))
+    a.fill_quick(false)
+    let (w, h) = a.quick_size()
+    let x = info.free.left + (info.free.right - info.free.left - w) / 2
+    let y = info.free.top + (info.free.bottom - info.free.top) / 5
+    // HWND_TOPMOST, SWP_SHOWWINDOW
+    let _ = Ui.place(a.q.top, 0xFFFF_FFFF_FFFF_FFFF, x, y, w, h, 0x40)
+    let _ = Ui.bring_front(a.q.top)
+    let _ = Ui.set_focus(a.q.search)
+    let _ = Ui.update(a.q.top)
+}
+
+/// Hides quick search. With `back` the window that was in front comes back.
+pub fn App.close_quick(mut a: App, back: bool) needs { Ui } {
+    if !a.quick.open { return }
+    a.quick.open = false
+    if back && a.quick.before != 0 && a.quick.before != a.q.top && Ui.front() == a.q.top { let _ = Ui.bring_front(a.quick.before) }
+    let _ = Ui.show(a.q.top, 0)
+    a.quick.found = []
+    a.quick.spare = []
+    a.quick.asked = .None
+}
+
+/// Copies the frame to where the window's callback finds it.
+priv fn App.share_quick(a: App) {
+    let f = a.q
+    std.hot.with_box_mut<Frame, ()>(a.q_state) { mut shared => shared = f }
+}
+
+/// Takes on the colours of the explorer window.
+pub fn App.dress_quick(mut a: App) needs { Ui, Paint } {
+    if !a.quick.made { return }
+    a.q.look = a.f.look
+    a.q.wear_quick()
+    a.share_quick()
+    let _ = Ui.invalidate(a.q.top, 0, 1)
+}
+
+priv fn App.quick_size(a: App) -> (i32, i32) needs { Ui } {
+    let (rows, message) = std.hot.with_box<QuickView, (u64, bool)>(a.q.quick) { v => (v.rows.len(), !v.message.is_empty()) }
+    a.q.quick_size(rows, message)
+}
+
+// ---- what is found ----
+
+/// What was typed changed.
+pub fn App.quick_typed(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } { if a.quick.open { a.fill_quick(false) } }
+
+/// Finds what fits the text and shows it. `again` keeps the marked row, for when only what is known
+/// about the rows changed.
+priv fn App.fill_quick(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let begun = std.perf.now_ns()
+    let text = a.text_in(a.q.search)
+    let q = index.Query.parse(text)
+    let now = time_now()
+    let picks: Vec<Pick> = []
+    let note = ""
+    let message = ""
+    let v = a.take_view()
+    if q.is_empty() {
+        for r in a.quick.recent {
+            if picks.len() == QUICK_MOST { break }
+            picks.push(a.recent_pick(mut v, r, 0, []))
+        }
+        a.put_view(move v)
+    } else {
+        let words = [t.needle.clone() for t in q.terms]
+        let known: Vec<Vec<u8>> = []
+        for r in a.quick.recent {
+            let level = model.name_level(q, r.name) ?? 9
+            if level > 4 { continue }
+            let lead: i64 = match r.kind { model.RECENT_PROGRAM => lead_of(PROGRAM_LEAD, level), model.RECENT_PAGE => PAGE_LEAD, _ => 0 }
+            picks.push(a.recent_pick(mut v, r, level.to_i64() * 10 - lead - r.pull(now), words))
+            known.push(index.fold_ascii(r.target))
+        }
+        for p in a.quick.programs {
+            let level = model.name_level(q, p.name) ?? 9
+            if level > 4 || known.contains(index.fold_ascii(p.id)) { continue }
+            let score = level.to_i64() * 10 - lead_of(PROGRAM_LEAD, level)
+            // Nobody types a program's name to remove it.
+            if index.starts_with_folded(p.name, b"uninstall") { score += 30 }
+            picks.push(Pick { score, find: .Program(p.id.clone()), row: program_row(p.name, p.icon, words) })
+        }
+        for p in model.PAGES {
+            let address = model.bytes_of(p.address)
+            if known.contains(address) { continue }
+            if p.level(q) is .Some(level) { picks.push(Pick { score: level.to_i64() * 10 - PAGE_LEAD, find: .Page(address), row: page_row(model.bytes_of(p.name), words) }) }
+        }
+        a.put_view(move v)
+        let count = a.pick_files(q, now, words, known, mut picks)
+        if model.work_out(text) is .Some(answer) {
+            // Something that could be a date is only a sum when nothing else fits.
+            let score: i64 = if model.looks_like_date(text) { 1000 } else { -1000 }
+            picks.push(Pick { score, find: .Answer(answer.clone()), row: QuickRow { name: model.bytes_of("= $answer"), detail: model.bytes_of(text.trim()), kind: "Sum", glyph: 0xE8EF, act: "Copy the answer" } })
+        }
+        // Rows that fit as well stay in the order they were found in.
+        picks.sort_by { x, y => x.score.cmp(y.score) }
+        picks.truncate(QUICK_FILES)
+        if count > 0 {
+            let all = "Show all ${count_text(count)} ${if count == 1 { "file" } else { "files" }} in Fast Explorer"
+            picks.push(Pick { score: 0, find: .All, row: QuickRow { name: model.bytes_of(all), detail: [], kind: "", glyph: 0xE8FD, act: "Show all" } })
+        }
+        let tenths = (std.perf.now_ns() - begun) / 100_000
+        note = if a.names.ready() { "${count_text(count)} ${if count == 1 { "file" } else { "files" }} in ${tenths / 10}.${tenths % 10} ms" } else { "The file index isn't ready" }
+        if picks.len() == 0 { message = "Nothing found" }
+    }
+    let rows: Vec<QuickRow> = []
+    a.quick.finds.clear()
+    for p in picks {
+        rows.push(p.row.clone())
+        a.quick.finds.push(p.find.clone())
+    }
+    let before = q.is_empty()
+    let shown = std.hot.box_take<QuickView>(a.q.quick)
+    let same = again && shown.rows.len() == rows.len()
+    shown.rows = move rows
+    if !same {
+        shown.at = 0
+        shown.top = 0
+    }
+    shown.note = note
+    shown.message = message
+    shown.before = before
+    std.hot.box_put<QuickView>(a.q.quick, move shown)
+    a.fit_quick()
+}
+
+/// A program is ahead only when what was typed starts a word in its name.
+priv fn lead_of(lead: i64, level: u32) -> i64 { if level < 4 { lead } else { 0 } }
+
+/// Makes the window as high as its rows and has it drawn.
+priv fn App.fit_quick(a: App) needs { Ui } {
+    let (w, h) = a.quick_size()
+    let r = Rect {}
+    let _ = Ui.window_rect(a.q.top, mut r)
+    // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    if r.right - r.left != w || r.bottom - r.top != h { let _ = Ui.place(a.q.top, 0, 0, 0, w, h, 0x16) }
+    let _ = Ui.invalidate(a.q.top, 0, 0)
+}
+
+priv fn program_row(name: Vec<u8>, icon: i32, words: Vec<Vec<u8>>) -> QuickRow {
+    QuickRow { name: name.clone(), detail: [], kind: "App", icon, glyph: 0xECAA, marks: index.marks_of(name, words) }
+}
+
+priv fn page_row(name: Vec<u8>, words: Vec<Vec<u8>>) -> QuickRow {
+    QuickRow { name: name.clone(), detail: [], kind: "Settings", glyph: 0xE713, marks: index.marks_of(name, words) }
+}
+
+priv fn file_row(mut v: View, path: Vec<u8>, e: Entry, words: Vec<Vec<u8>>) -> QuickRow {
+    let own: Vec<u8> = if e.has_own_look() { path.clone() } else { [] }
+    let look = v.look_of(e, own)
+    let ending = model.extension(e.name)
+    QuickRow {
+        name: e.name.clone(), detail: model.parent(path) ?? [], kind: if e.is_folder() { "Folder" } else { look.kind.clone() }, icon: look.icon
+        overlay: if !e.is_folder() && (ending == b"lnk" || ending == b"url") { v.link_overlay } else { 0 }
+        marks: index.marks_of(e.name, words), file: true, look: e.look_key(own)
+    }
+}
+
+/// Something that was opened before.
+priv fn App.recent_pick(a: App, mut v: View, r: model.Recent, score: i64, words: Vec<Vec<u8>>) -> Pick {
+    match r.kind {
+        model.RECENT_PROGRAM => {
+            let icon: i32 = -1
+            for p in a.quick.programs { if p.id == r.target { icon = p.icon } }
+            Pick { score, find: .Program(r.target.clone()), row: program_row(r.name, icon, words) }
+        }
+        model.RECENT_PAGE => Pick { score, find: .Page(r.target.clone()), row: page_row(r.name, words) }
+        model.RECENT_FOLDER => {
+            let e = Entry { name: r.name.clone(), attrs: model.ATTR_FOLDER, size: 0, mtime: 0 }
+            Pick { score, find: .Folder(r.target.clone()), row: file_row(mut v, r.target, e, words) }
+        }
+        _ => {
+            let e = Entry { name: r.name.clone(), attrs: 0x80, size: 0, mtime: 0 }
+            Pick { score, find: .File(r.target.clone()), row: file_row(mut v, r.target, e, words) }
+        }
+    }
+}
+
+/// Adds the files that fit best, leaving out the paths in `known`. Returns how many fit at all.
+priv fn App.pick_files(mut a: App, q: index.Query, now: u64, words: Vec<Vec<u8>>, known: Vec<Vec<u8>>, mut picks: Vec<Pick>) -> u64 needs { std.tasks.Tasks } {
+    if !a.names.ready() { return 0 }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let count: u64 = 0
+    match try index.Index.open(m.view_of()) {
+        .Err(_) => {}
+        .Ok(ix) => {
+            let narrow = false
+            if a.quick.asked is .Some(old) {
+                narrow = old.version == v.overlay.version && a.quick.generation == a.names.generation && a.quick.found.len() < NARROW_LIMIT && q.narrows(old.query)
+            }
+            let hits = std.mem.take(mut a.quick.spare)
+            if narrow { index.search_within(ix, v.overlay, q, .None, a.quick.found, mut hits) } else { index.search_into(ix, v.overlay, q, .None, mut hits) }
+            count = hits.len()
+            for b in index.best_of(ix, v.overlay, q, hits, QUICK_FILES, now) {
+                let path = index.item_path(ix, v.overlay, b.item)
+                if known.contains(index.fold_ascii(path)) { continue }
+                let e = Entry { name: index.item_name(ix, v.overlay, b.item).to_vec(), attrs: index.item_attrs(ix, v.overlay, b.item), size: 0, mtime: 0 }
+                let find: Find = if e.is_folder() { .Folder(path.clone()) } else { .File(path.clone()) }
+                picks.push(Pick { score: b.rank.to_i64(), find: move find, row: file_row(mut v, path, e, words) })
+            }
+            a.quick.spare = move a.quick.found
+            a.quick.found = move hits
+            a.quick.asked = .Some(Asked { query: q.clone(), inside: [], version: v.overlay.version })
+            a.quick.generation = a.names.generation
+        }
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    count
+}
+
+// ---- keys and the mouse ----
+
+/// Marks another row, `by` further down, and keeps it in sight.
+priv fn App.move_quick(a: App, by: i64) needs { Ui } {
+    std.hot.with_box_mut<QuickView, ()>(a.q.quick) { mut v =>
+        if v.rows.len() == 0 { return }
+        let last = v.rows.len().to_i64() - 1
+        let to = v.at.to_i64() + by
+        // One step past an end goes round to the other.
+        if to < 0 { to = if by == -1 { last } else { 0 } }
+        if to > last { to = if by == 1 { 0 } else { last } }
+        v.at = to.to_u64()
+        if v.at < v.top { v.top = v.at }
+        if v.at >= v.top + QUICK_MOST { v.top = v.at + 1 - QUICK_MOST }
+    }
+    let _ = Ui.invalidate(a.q.top, 0, 0)
+}
+
+/// Scrolls with the wheel.
+priv fn App.roll_quick(a: App, up: bool) needs { Ui } {
+    std.hot.with_box_mut<QuickView, ()>(a.q.quick) { mut v =>
+        if v.rows.len() <= QUICK_MOST { return }
+        let most = v.rows.len() - QUICK_MOST
+        v.top = if up { if v.top > 3 { v.top - 3 } else { 0 } } else if v.top + 3 < most { v.top + 3 } else { most }
+        if v.at < v.top { v.at = v.top }
+        if v.at >= v.top + QUICK_MOST { v.at = v.top + QUICK_MOST - 1 }
+    }
+    let _ = Ui.invalidate(a.q.top, 0, 0)
+}
+
+/// The mouse did something in the window.
+pub fn App.quick_mouse(mut a: App, message: u32, x: i32, y: i32) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let f = a.q
+    let on = std.hot.with_box<QuickView, Option<u64>>(a.q.quick) { v => f.quick_row_at(v, y) }
+    let .Some(row) = on else { return }
+    if message == WM_MOUSEMOVE {
+        // A window that opens or grows under a mouse at rest is told of a move as well.
+        let p = Point {}
+        let _ = Ui.cursor_at(mut p)
+        if p.packed() == a.quick.mouse.packed() { return }
+        a.quick.mouse = p
+    }
+    let changed = std.hot.with_box_mut<QuickView, bool>(a.q.quick) { mut v =>
+        let other = v.at != row
+        v.at = row
+        other
+    }
+    if changed { let _ = Ui.invalidate(a.q.top, 0, 0) }
+    if message == WM_LBUTTONUP { a.open_find(false) }
+}
+
+/// Handles a message for the box in quick search. Returns whether it did.
+pub fn App.before_quick(mut a: App, m: Msg) -> bool needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let ctrl = Ui.key_state(VK_CONTROL) < 0
+    match m.message {
+        WM_MOUSEWHEEL => a.roll_quick((m.wparam >> 16).to_i16() > 0)
+        // Letting go of Alt after the shortcut would start the window's menu.
+        WM_SYSKEYUP => return m.wparam == VK_MENU.to_u64()
+        WM_KEYDOWN => {
+            match m.wparam {
+                VK_ESCAPE => a.close_quick(true)
+                VK_DOWN => a.move_quick(1)
+                VK_UP => a.move_quick(-1)
+                VK_PAGE_DOWN => a.move_quick(QUICK_MOST.to_i64())
+                VK_PAGE_UP => a.move_quick(-QUICK_MOST.to_i64())
+                VK_TAB => {}
+                VK_RETURN => a.open_find(ctrl)
+                VK_DELETE => {
+                    if Ui.text_length(a.q.search) > 0 { return false }
+                    a.forget_find()
+                }
+                // C, unless a part of the text is marked
+                67 => {
+                    // EM_GETSEL
+                    let marked = Ui.send(a.q.search, 0xB0, 0, 0)
+                    if !ctrl || (marked & 0xFFFF) != ((marked >> 16) & 0xFFFF) { return false }
+                    a.copy_find()
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+// ---- doing something with a row ----
+
+priv fn App.marked_find(a: App) -> Option<Find> {
+    let at = std.hot.with_box<QuickView, u64>(a.q.quick) { v => v.at }
+    if at >= a.quick.finds.len() { return .None }
+    .Some(a.quick.finds[at].clone())
+}
+
+/// Opens the marked row, or with `place` shows the folder it is in.
+priv fn App.open_find(mut a: App, place: bool) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let .Some(find) = a.marked_find() else { return }
+    let text = a.text_in(a.q.search)
+    let name = std.hot.with_box<QuickView, Vec<u8>>(a.q.quick) { v => v.rows[v.at].name.clone() }
+    // What is started may come to the front, although this window is there now: ASFW_ANY.
+    let _ = Ui.let_front(0xFFFF_FFFF)
+    match move find {
+        .Program(id) => {
+            let at = model.bytes_of(PROGRAMS_PLACE)
+            at.append_copy(id)
+            a.open_path(at, [])
+            a.note_opened(model.RECENT_PROGRAM, id, name)
+        }
+        .Page(address) => {
+            a.open_path(address, [])
+            a.note_opened(model.RECENT_PAGE, address, name)
+        }
+        .File(path) => {
+            if place { a.show_in_folder(path) } else { a.open_path(path, model.parent(path) ?? []) }
+            a.note_opened(model.RECENT_FILE, path, name)
+        }
+        .Folder(path) => {
+            if place { a.show_in_folder(path) } else { a.show_folder(path) }
+            a.note_opened(model.RECENT_FOLDER, path, name)
+        }
+        .Answer(answer) => {
+            a.copy_text(model.bytes_of(answer))
+            a.close_quick(true)
+            return
+        }
+        .All => {
+            a.bring_up([])
+            a.set_scope(SCOPE_ALL)
+            // The box tells the window, which runs the search.
+            let _ = Ui.set_text(a.f.search, winapi.wide(text))
+            let _ = Ui.set_focus(a.f.search)
+            a.last_focus = a.f.search
+        }
+    }
+    a.close_quick(false)
+}
+
+/// Opens a folder in the explorer window, in a tab of its own.
+priv fn App.show_folder(mut a: App, path: Vec<u8>) needs { Ui, Sys } { a.bring_up(path) }
+
+/// Opens the folder something is in, with it selected.
+priv fn App.show_in_folder(mut a: App, path: Vec<u8>) needs { Ui, Sys } {
+    let place = model.parent(path) ?? []
+    a.bring_up(place)
+    a.go(place, .Stay, [model.leaf(path).to_vec()])
+}
+
+/// Puts the path of the marked row, or an answer, on the clipboard.
+priv fn App.copy_find(mut a: App) needs { Ui, Sys } {
+    let .Some(find) = a.marked_find() else { return }
+    let text: Vec<u8> = match move find { .File(p) => move p, .Folder(p) => move p, .Answer(s) => model.bytes_of(s), _ => [] }
+    if text.len() == 0 { return }
+    a.copy_text(text)
+    a.close_quick(true)
+}
+
+priv fn App.copy_text(a: App, text: Vec<u8>) needs { Ui, Sys } {
+    if Ui.open_clipboard(a.f.top) == 0 { return }
+    let _ = Ui.empty_clipboard()
+    let units = wide_name(text)
+    // GMEM_MOVEABLE, CF_UNICODETEXT
+    let h = Ui.global_alloc(2, units.len() * 2)
+    if h != 0 {
+        Sys.copy_out(Ui.global_lock(h), units, units.len() * 2)
+        let _ = Ui.global_unlock(h)
+        let _ = Ui.set_clipboard(13, h)
+    }
+    let _ = Ui.close_clipboard()
+}
+
+/// Remembers that something was opened, here and on disk.
+priv fn App.note_opened(mut a: App, kind: u8, target: Vec<u8>, name: Vec<u8>) needs { Sys, winapi.Kernel } {
+    model.remember(mut a.quick.recent, kind, target, name, time_now())
+    a.keep_recent()
+}
+
+priv fn App.keep_recent(mut a: App) needs { Sys } {
+    a.errands.push(Errand { lane: .Quick, job: .Keep { path: recent_file(), data: model.write_recents(a.quick.recent) } })
+}
+
+/// Takes the marked row off the list of what was opened before.
+priv fn App.forget_find(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    let at = std.hot.with_box<QuickView, u64>(a.q.quick) { v => v.at }
+    if at >= a.quick.recent.len() { return }
+    let _ = a.quick.recent.try_remove(at)
+    a.keep_recent()
+    a.fill_quick(false)
+    a.move_quick(if at > 0 && at < a.quick.finds.len() { at.to_i64() } else { 0 })
+}

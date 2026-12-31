@@ -113,11 +113,21 @@ priv fn has_own_icon(extension: [u8]) -> bool {
 
 /// The look of row `i`. When it isn't known yet, notes that it is wanted.
 priv fn View.look(mut v: View, data: [u8], i: u64, e: Entry) -> Look {
-    let ending: Vec<u8> = if e.is_folder() { ['\\'] } else { model.extension(e.name) }
-    // Folders with their own icon are marked read-only or system.
-    let own = if e.is_folder() { (e.attrs & 5) != 0 } else { has_own_icon(ending) }
-    if !v.searching && v.listing.kind is .Drives { own = true }
-    let key: Vec<u8> = if own { v.path(data, i) } else { ending.clone() }
+    let own = !v.searching && v.listing.kind is .Drives || e.has_own_look()
+    v.look_of(e, if own { v.path(data, i) } else { [] })
+}
+
+/// Folders with their own icon are marked read-only or system.
+pub fn Entry.has_own_look(e: Entry) -> bool { if e.is_folder() { (e.attrs & 5) != 0 } else { has_own_icon(model.extension(e.name)) } }
+
+/// What the look of a file is stored under; `own` is its path when it has a look of its own.
+pub fn Entry.look_key(e: Entry, own: Vec<u8>) -> Vec<u8> { if own.len() > 0 { own.clone() } else if e.is_folder() { ['\\'] } else { model.extension(e.name) } }
+
+/// The look of a file or folder, which is wanted from now on when it isn't known yet.
+pub fn View.look_of(mut v: View, e: Entry, path: Vec<u8>) -> Look {
+    let own = path.len() > 0
+    let ending = e.look_key([])
+    let key = e.look_key(path)
     if v.looks.get_view(key) is .Some(l) { return Look { icon: l.icon, kind: l.kind.clone() } }
     let ask = true
     for w in v.wanted { if w.key == key { ask = false } }

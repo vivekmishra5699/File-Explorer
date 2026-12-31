@@ -1,0 +1,168 @@
+/// Staying ready in the background, for those who turn it on: the window hides instead of closing,
+/// a small icon sits next to the clock, and quick search answers its shortcut at any time.
+namespace app
+
+/// The title of a window that is hidden like this. A new start of the program looks for it and
+/// passes its folder on, which is faster than opening everything again.
+const RESTING_TITLE: str = "Fast Explorer (in the background)"
+
+const RUN_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+const RUN_NAME: str = "Fast Explorer"
+const USER_ROOT: u64 = 0xFFFF_FFFF_8000_0001
+
+/// Marks the messages with a folder in them.
+const PARCEL_FOLDER: u64 = 0x4658_0001
+const PARCEL_MOST: u32 = 65_536
+
+const TRAY_OPEN: u32 = 1
+const TRAY_QUICK: u32 = 2
+const TRAY_STAY: u32 = 3
+const TRAY_EXIT: u32 = 4
+
+// ---- passing a folder on ----
+
+/// Passes a folder to a copy of the program that rests in the background. Returns whether there was
+/// one that took it.
+pub fn hand_over(folder: Vec<u8>) -> bool needs { Ui, Sys } {
+    let to = Ui.find_window(winapi.wide("FastExplorer"), winapi.wide(RESTING_TITLE))
+    if to == 0 { return false }
+    // It may come to the front: ASFW_ANY.
+    let _ = Ui.let_front(0xFFFF_FFFF)
+    let units = wide_name(folder)
+    let at = pin(units)
+    defer { unpin(at) }
+    let answer: u64 = 0
+    // SMTO_ABORTIFHUNG
+    let _ = Ui.send_parcel(to, WM_COPYDATA, 0, Parcel { kind: PARCEL_FOLDER, n: units.len().to_u32() * 2, at }, 2, 3000, mut answer)
+    answer == PARCEL_FOLDER
+}
+
+/// Takes such a folder in. All it can do is show a folder, whoever sent it.
+pub fn take_parcel(f: Frame, at: u64) -> i64 needs { std.Unsafe, Sys } {
+    if at == 0 { return 0 }
+    let p = std.ffi.Ptr.from_raw<Parcel>(at).read()
+    if p.kind != PARCEL_FOLDER || p.at == 0 || p.n < 2 || p.n > PARCEL_MOST { return 0 }
+    let n = p.n.to_u64() / 2
+    let units: Vec<u16> = Vec.filled(n, 0)
+    Sys.copy_units(mut units, p.at, n * 2)
+    note(f, Event { what: .HandedOver, text: narrow_name(units) })
+    PARCEL_FOLDER.to_i64()
+}
+
+// ---- hiding and coming back ----
+
+/// What the title of the explorer window is.
+pub fn App.window_title(a: App) -> str { if a.resting { RESTING_TITLE } else { "${model.title(a.tabs[a.now].path)} - Fast Explorer" } }
+
+/// Hides the explorer window and lets go of the folder that was open in it.
+pub fn App.rest(mut a: App) needs { Ui, Sys } {
+    a.resting = true
+    let _ = Ui.show(a.f.top, 0)
+    a.start_over([])
+}
+
+/// One tab, without a past.
+priv fn App.start_over(mut a: App, path: Vec<u8>) needs { Ui, Sys } {
+    a.tabs.clear()
+    a.now = 0
+    a.undos.clear()
+    a.open_tab(path, true)
+}
+
+/// Brings the explorer window to the front with a folder in it, or as it is when `path` is empty.
+pub fn App.bring_up(mut a: App, path: Vec<u8>) needs { Ui, Sys } {
+    let rested = a.resting
+    a.resting = false
+    if rested { a.start_over(path) } else if path.len() > 0 && !model.same_path(a.tabs[a.now].path, path) { a.open_tab(path, true) }
+    // SW_RESTORE, SW_SHOW
+    let _ = Ui.show(a.f.top, if Ui.is_minimized(a.f.top) != 0 { 9 } else { 5 })
+    let _ = Ui.bring_front(a.f.top)
+    a.focus_list()
+}
+
+// ---- the icon next to the clock ----
+
+/// Shows the small icon, or takes it away.
+pub fn App.show_tray(a: App, on: bool) needs { Ui } {
+    // NOTIFYICONDATAW, with NIF_MESSAGE | NIF_ICON | NIF_TIP
+    let d: Vec<u8> = Vec.filled(976, 0)
+    std.bytes.store_u32_le_slice(mut d, 0, 976)
+    std.bytes.store_u64_le_slice(mut d, 8, a.f.top)
+    std.bytes.store_u32_le_slice(mut d, 16, 1)
+    std.bytes.store_u32_le_slice(mut d, 20, 7)
+    std.bytes.store_u32_le_slice(mut d, 24, WM_TRAY)
+    std.bytes.store_u64_le_slice(mut d, 32, Ui.load_icon(Ui.module(0), 1))
+    let tip = winapi.wide(if a.quick.keys().is_empty() { "Fast Explorer" } else { "Fast Explorer: ${a.quick.keys()} to search" })
+    for i in 0..tip.len() { std.bytes.store_u16_le_slice(mut d, 40 + i * 2, tip[i]) }
+    // NIM_ADD, NIM_DELETE. Adding fails when it is there, so it is taken away first.
+    let _ = Ui.tray(2, d)
+    if on { let _ = Ui.tray(0, d) }
+}
+
+/// The mouse did something on that icon.
+pub fn App.tray_used(mut a: App, message: u32) needs { Ui, Sys, Paint, winapi.Kernel, std.tasks.Tasks } {
+    if message == WM_LBUTTONUP {
+        a.bring_up([])
+        return
+    }
+    // WM_RBUTTONUP
+    if message != 0x205 { return }
+    let menu = Ui.create_menu()
+    let keys = a.quick.keys()
+    let items: Vec<(u32, u32, str)> = [
+        (TRAY_OPEN, 0, "Open Fast Explorer")
+        (TRAY_QUICK, 0, if keys.is_empty() { "Quick search" } else { "Quick search\t$keys" })
+        (0, 0x800, "")
+        (TRAY_STAY, if a.stay { 8 } else { 0 }, "Keep quick search ready in the background")
+        (TRAY_EXIT, 0, "Exit")
+    ]
+    for i in 0..items.len() { let _ = Ui.insert_menu(menu, i.to_u32(), 0x400 | items[i].1, items[i].0.to_u64(), winapi.wide(items[i].2)) }
+    let at = Point {}
+    let _ = Ui.cursor_at(mut at)
+    // Without this the menu would stay when something else is clicked.
+    let _ = Ui.bring_front(a.f.top)
+    // TPM_RETURNCMD | TPM_RIGHTBUTTON
+    let picked = Ui.track_menu(menu, 0x102, at.x, at.y, a.f.top, 0)
+    let _ = Ui.destroy_menu(menu)
+    match picked {
+        TRAY_OPEN => a.bring_up([])
+        TRAY_QUICK => a.open_quick()
+        TRAY_STAY => a.set_stay(!a.stay)
+        TRAY_EXIT => a.leave()
+        _ => {}
+    }
+}
+
+// ---- turning it on and off ----
+
+/// Whether quick search starts with Windows.
+pub fn starts_with_windows() -> bool needs { Sys } {
+    // RRF_RT_REG_SZ
+    Sys.registry_has(USER_ROOT, winapi.wide(RUN_KEY), winapi.wide(RUN_NAME), 2, 0, 0, 0) == 0
+}
+
+/// Turns staying in the background on or off, from now on and when Windows starts.
+pub fn App.set_stay(mut a: App, on: bool) needs { Ui, Sys, winapi.Kernel } {
+    a.stay = on
+    if on {
+        let line = winapi.wide("\"${winapi.own_path()}\" --quick")
+        // REG_SZ
+        let _ = Sys.registry_set_text(USER_ROOT, winapi.wide(RUN_KEY), winapi.wide(RUN_NAME), 1, line, line.len().to_u32() * 2)
+    } else {
+        let _ = Sys.registry_drop(USER_ROOT, winapi.wide(RUN_KEY), winapi.wide(RUN_NAME))
+    }
+    a.show_tray(on)
+    // A window that is hidden and no longer stays has nothing left to do.
+    if !on && a.resting { a.leave() }
+}
+
+/// Ends the program. While files are still being copied it only hides, and ends after.
+pub fn App.leave(mut a: App) needs { Ui } {
+    if a.stay || a.resting { a.show_tray(false) }
+    if a.busy > 0 {
+        a.closing = true
+        let _ = Ui.show(a.f.top, 0)
+    } else {
+        let _ = Ui.destroy(a.f.top)
+    }
+}

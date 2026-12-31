@@ -160,11 +160,13 @@ const MORE_ALL: u32 = 2
 const MORE_HIDDEN: u32 = 3
 const MORE_TERMINAL: u32 = 4
 const MORE_PROPERTIES: u32 = 5
+const MORE_QUICK: u32 = 20
+const MORE_STAY: u32 = 21
 /// Followed by the number of the look.
 const MORE_LOOK: u32 = 10
 
 /// The menu of the button with the three dots.
-pub fn App.show_more(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint } {
+pub fn App.show_more(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks } {
     let menu = Ui.create_menu()
     let looks = Ui.create_menu()
     let look = user_number(OWN_KEY, "Look", LOOK_WINDOWS)
@@ -179,6 +181,9 @@ pub fn App.show_more(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint } {
         (MORE_HIDDEN, if a.hidden { 8 } else { 0 }, "Show hidden files\tCtrl+H")
         // MF_POPUP
         (0, 0x10, "Look")
+        (0, 0x800, "")
+        (MORE_QUICK, 0, if a.quick.keys().is_empty() { "Quick search" } else { "Quick search\t${a.quick.keys()}" })
+        (MORE_STAY, if a.stay || starts_with_windows() { 8 } else { 0 }, "Keep quick search ready in the background")
         (0, 0x800, "")
         (MORE_TERMINAL, if here.len() > 0 { 0 } else { 1 }, "Open a command line here")
         (MORE_PROPERTIES, if here.len() > 0 { 0 } else { 1 }, "Properties of this folder")
@@ -207,6 +212,8 @@ pub fn App.show_more(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint } {
             a.open_path(narrow_name(room), here)
         }
         MORE_PROPERTIES => a.run_verb([], "properties")
+        MORE_QUICK => a.open_quick()
+        MORE_STAY => a.set_stay(!(a.stay || starts_with_windows()))
         MORE_LOOK | 11 | 12 => {
             keep_number("Look", picked - MORE_LOOK)
             a.change_look()
@@ -405,17 +412,45 @@ pub fn App.make_folder(mut a: App) needs { Ui } {
         let _ = Ui.beep(0)
         return
     }
+    a.finish_naming()
     a.operate(.Make { place, name: b"New folder" })
 }
 
 /// Starts editing the name of a row.
-pub fn App.edit_name(a: App, row: u64) needs { Ui } {
+pub fn App.edit_name(mut a: App, row: u64) needs { Ui } {
+    a.finish_naming()
     a.focus_list()
     let _ = Ui.send(a.f.list, LVM_EDITLABELW, row, 0)
+    a.hear_names()
 }
 
-/// The name of a row is open for editing: mark the part before the extension.
-pub fn App.mark_stem(a: App, row: u64) needs { Ui } {
+/// Whether a name in the list is open for editing.
+pub fn App.name_open(a: App) -> bool needs { Ui } { Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0 }
+
+/// Takes the name that is being typed, as Enter does.
+pub fn App.finish_naming(mut a: App) needs { Ui } {
+    if !a.name_open() { return }
+    a.focus_list()
+    if a.name_open() { let _ = Ui.send(a.f.list, LVM_CANCELEDITLABEL, 0, 0) }
+    a.hear_names()
+}
+
+/// Handles what the list said about names now, while its rows are still the ones it meant.
+priv fn App.hear_names(mut a: App) needs { Ui } {
+    let events = std.hot.with_box_mut<Inbox, Vec<Event>>(a.f.inbox) { mut box =>
+        let out: Vec<Event> = []
+        let rest: Vec<Event> = []
+        for e in box.events { if e.what is .NameOpened || e.what is .Renamed { out.push(e.clone()) } else { rest.push(e.clone()) } }
+        box.events = rest
+        out
+    }
+    for e in events { if e.what is .NameOpened { a.name_opened(e.a.to_u64()) } else { a.renamed(e.text) } }
+}
+
+/// The name of a row is open for editing: remember whose it is, and mark the part before the
+/// extension.
+pub fn App.name_opened(mut a: App, row: u64) needs { Ui } {
+    a.naming = if a.row_entry(row) is .Some(_) { a.row_path(row) } else { [] }
     let edit = Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0).to_u64()
     if edit == 0 { return }
     let .Some(e) = a.row_entry(row) else { return }
@@ -423,18 +458,19 @@ pub fn App.mark_stem(a: App, row: u64) needs { Ui } {
     let _ = Ui.send(edit, EM_SETSEL, 0, wide_name(e.name.view_of()[0..stem]).len().to_i64() - 1)
 }
 
-/// A new name was typed for a row.
-pub fn App.renamed(mut a: App, row: u64, typed: Vec<u8>) needs { Ui } {
-    let .Some(e) = a.row_entry(row) else { return }
+/// A new name was typed.
+pub fn App.renamed(mut a: App, typed: Vec<u8>) needs { Ui } {
+    let path = a.naming.clone()
+    a.naming = []
     let name = model.bytes_of(model.text_of(typed).trim())
-    if name.len() == 0 || name == e.name { return }
+    if path.len() == 0 || name.len() == 0 || name == model.leaf(path).to_vec() { return }
     for b in name {
         if b < 32 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
             a.complain("A name can't contain any of these:  \\ / : * ? \" < > |")
             return
         }
     }
-    a.operate(.Rename { path: a.row_path(row), name })
+    a.operate(.Rename { path, name })
 }
 
 /// An operation is done: remember how to undo it, and select what it made.
@@ -454,6 +490,7 @@ pub fn App.operated(mut a: App, op: Op, outcome: Outcome, undoing: bool) needs {
         return
     }
     let edit = op is .Make { .. } && names.len() == 1
+    if edit { a.edit_next = false }
     a.go(here, .Stay, names)
-    if a.going is .Some(_) { a.edit_next = edit }
+    if edit { a.edit_next = true }
 }

@@ -37,7 +37,9 @@ Package {
             "CreateCompatibleBitmap", "SelectObject", "DeleteDC", "BitBlt", "CreateSolidBrush", "DwmSetWindowAttribute",
             "GdiplusStartup", "GdipCreateFromHDC", "GdipDeleteGraphics", "GdipSetSmoothingMode", "GdipSetPixelOffsetMode",
             "GdipCreatePath", "GdipAddPathArcI", "GdipClosePathFigure", "GdipDeletePath", "GdipCreateSolidFill",
-            "GdipDeleteBrush", "GdipFillPath", "@indirect",
+            "GdipDeleteBrush", "GdipFillPath", "fx_quick", "RegisterHotKey", "GetForegroundWindow", "SetForegroundWindow",
+            "AllowSetForegroundWindow", "MonitorFromPoint", "GetMonitorInfoW", "RegisterWindowMessageW", "FindWindowW",
+            "SendMessageTimeoutW", "Shell_NotifyIconW", "RegDeleteKeyValueW", "CreateMutexW", "@indirect",
         ]
         windows: Link {
             libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32", "dwmapi", "gdiplus"]

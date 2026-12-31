@@ -14,6 +14,8 @@ pub shareable extern service Com {
     // IShellItem and IShellItemArray
     @indirect fn display_name(fp: u64, this: u64, kind: u32, mut out: u64) -> i32
     @indirect fn bind_to(fp: u64, this: u64, context: u64, handler: Guid, iid: Guid, mut out: u64) -> i32
+    // IEnumShellItems
+    @indirect fn next_item(fp: u64, this: u64, n: u32, mut out: u64, got: u64) -> i32
     // IShellFolder
     @indirect fn view_object(fp: u64, this: u64, hwnd: u64, iid: Guid, mut out: u64) -> i32
     // IContextMenu
@@ -76,6 +78,10 @@ pub const CLSID_FILE_OPERATION: Guid = Guid { a: 0x3AD0_5575, b: 0x8857, c: 0x48
 /// The handler that gives a set of files its menu.
 pub const BHID_UI_OBJECT: Guid = Guid { a: 0x3981_E225, b: 0xF559, c: 0x11D3, d: [0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5] }
 
+/// The handler that goes through the things in a folder, and what it is called by.
+pub const BHID_ITEMS: Guid = Guid { a: 0x94F6_0519, b: 0x2850, c: 0x4924, d: [0xAA, 0x5A, 0xD1, 0x5E, 0x84, 0x86, 0x80, 0x39] }
+pub const IID_ITEMS: Guid = Guid { a: 0x7062_9033, b: 0xE363, c: 0x4A28, d: [0xA5, 0x67, 0x0D, 0xB7, 0x80, 0x06, 0xE6, 0xD7] }
+
 /// The address of function `n` of an object.
 pub fn slot(this: u64, n: u64) -> u64 needs { std.Unsafe } {
     let table = std.ffi.Ptr.from_raw<u64>(this).read()
@@ -106,11 +112,12 @@ pub fn shell_items(paths: Vec<Vec<u8>>) -> u64 needs { Sys, Com } {
 }
 
 /// The path of a shell item, or nothing when it isn't a file.
-pub fn item_file(item: u64) -> Vec<u8> needs { std.Unsafe, Sys, Com } {
-    if item == 0 { return [] }
+pub fn item_file(item: u64) -> Vec<u8> needs { std.Unsafe, Sys, Com } { if item == 0 { [] } else { item_text(item, 0x8005_8000) } }
+
+/// One of the names of a shell item: an `SIGDN` says which.
+pub fn item_text(item: u64, kind: u32) -> Vec<u8> needs { std.Unsafe, Sys, Com } {
     let text: u64 = 0
-    // SIGDN_FILESYSPATH
-    if Com.display_name(slot(item, 5), item, 0x8005_8000, mut text) != 0 { return [] }
+    if Com.display_name(slot(item, 5), item, kind, mut text) != 0 { return [] }
     let path = text_at(text)
     Sys.com_free(text)
     path

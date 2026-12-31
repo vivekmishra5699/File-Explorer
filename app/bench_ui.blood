@@ -31,7 +31,7 @@ pub fn App.time_start(mut a: App) -> bool needs { Ui, Sys } {
     }
     if t.ready == 0 && a.names.ready() && a.names.next_look > 0 { t.ready = age_ms() }
     a.timing = .Some(t.clone())
-    t.listed > 0 && t.ready > 0
+    t.listed > 0 && t.ready > 0 && a.quick.made
 }
 
 /// Types words into the search box, one key at a time, and closes the window.
@@ -79,6 +79,19 @@ pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.
     for i in 0..6 { out.push("  \"${slow[i * ROUNDS].1}\" ${ms(slow[i * ROUNDS].0)}") }
     out.push("\n")
     out.push("first letter in \"This folder\":$inside\n")
+    a.close_quick(false)
+    a.open_quick()
+    let quick: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        for word in WORDS {
+            for b in std.bytes.of_str(word) { quick.push(a.time_quick(b.to_u64())) }
+            for _ in std.bytes.of_str(word) { quick.push(a.time_quick(8)) }
+        }
+    }
+    a.close_quick(false)
+    quick.sort_u64()
+    let q = quick.len()
+    out.push("quick search, key press to results drawn, $q presses: middle ${ms(quick[q / 2])}, 95% within ${ms(quick[q * 95 / 100])}, slowest ${ms(quick[q - 1])}\n")
     if unseen > 0 { out.push("not valid: the window was covered or the screen off for $unseen presses, so nothing was drawn\n") }
     let _ = try winapi.write_file(t.file, std.bytes.of_str(out))
     a.timing = .None
@@ -93,6 +106,16 @@ priv fn App.time_key(mut a: App, key: u64) -> u64 needs { std.Unsafe, Ui, Sys, C
     let _ = Ui.send(a.f.search, 0x102, key, 1)
     a.settle()
     let _ = Ui.update(a.f.list)
+    let _ = Ui.flush()
+    (std.perf.now_ns() - begun) / 1000
+}
+
+/// The same for quick search.
+priv fn App.time_quick(mut a: App, key: u64) -> u64 needs { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.Tasks } {
+    let begun = std.perf.now_ns()
+    let _ = Ui.send(a.q.search, 0x102, key, 1)
+    a.settle()
+    let _ = Ui.update(a.q.top)
     let _ = Ui.flush()
     (std.perf.now_ns() - begun) / 1000
 }

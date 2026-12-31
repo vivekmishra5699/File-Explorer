@@ -233,6 +233,14 @@ pub struct ShellRun {
 @repr(C) @derive(Copy)
 pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
 
+/// `MONITORINFO`: a screen, and the part of it the taskbar leaves free.
+@repr(C) @derive(Copy)
+pub struct ScreenInfo { size: u32 = 40, whole: Rect = Rect {}, free: Rect = Rect {}, flags: u32 = 0 }
+
+/// `COPYDATASTRUCT`: bytes for a window of another program.
+@repr(C) @derive(Copy)
+pub struct Parcel { kind: u64, n: u32, pad: u32 = 0, at: u64 }
+
 /// Calls that belong to the thread with the window.
 @target(os: "windows")
 pub extern service Ui {
@@ -282,7 +290,8 @@ pub extern service Ui {
     fn focus() -> u64 = "GetFocus"
     fn parent(h: u64) -> u64 = "GetParent"
     fn ancestor(h: u64, how: u32) -> u64 = "GetAncestor"
-    fn window_at(p: Point) -> u64 = "WindowFromPoint"
+    /// The place is packed: y in the upper half, x in the lower.
+    fn window_at(place: u64) -> u64 = "WindowFromPoint"
     fn metric(which: i32) -> i32 = "GetSystemMetrics"
     fn capture(h: u64) -> u64 = "SetCapture"
     fn release_capture() -> i32 = "ReleaseCapture"
@@ -324,6 +333,17 @@ pub extern service Ui {
     fn next_change(h: u64) -> i32 = "FindNextChangeNotification"
     fn close_change(h: u64) -> i32 = "FindCloseChangeNotification"
     @c_symbol("fx_window") fn window_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    fn hot_key(h: u64, id: i32, with: u32, key: u32) -> i32 = "RegisterHotKey"
+    fn front() -> u64 = "GetForegroundWindow"
+    fn bring_front(h: u64) -> i32 = "SetForegroundWindow"
+    fn let_front(process: u32) -> i32 = "AllowSetForegroundWindow"
+    fn screen_at(place: u64, how: u32) -> u64 = "MonitorFromPoint"
+    fn screen_info(screen: u64, mut out: ScreenInfo) -> i32 = "GetMonitorInfoW"
+    fn message_number(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn find_window(@ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn send_parcel(h: u64, m: u32, from: u64, p: Parcel, how: u32, ms: u32, mut answer: u64) -> i64 = "SendMessageTimeoutW"
+    fn tray(how: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"
+    @c_symbol("fx_quick") fn quick_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
     @c_symbol("fx_head") fn head_callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
 }
 
@@ -357,6 +377,10 @@ pub shareable extern service Sys {
     fn error_text(flags: u32, source: u64, code: u32, language: u32, @ptr mut out: [u16], room: u32, more: u64) -> u32 = "FormatMessageW"
     fn registry_number(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut out: u32, mut len: u32) -> i32 = "RegGetValueW"
     fn registry_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, mut value: u32, n: u32) -> i32 = "RegSetKeyValueW"
+    fn registry_set_text(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr text: [u16], n: u32) -> i32 = "RegSetKeyValueW"
+    fn registry_has(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, out: u64, len: u64) -> i32 = "RegGetValueW"
+    fn registry_drop(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn mutex(security: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
     fn com_start(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
     fn com_stop() = "CoUninitialize"
     fn ole_start(reserved: u64) -> i32 = "OleInitialize"
@@ -384,6 +408,8 @@ pub const WM_SETTINGCHANGE: u32 = 0x1A
 pub const WM_GETMINMAXINFO: u32 = 0x24
 pub const WM_NCCALCSIZE: u32 = 0x83
 pub const WM_NCHITTEST: u32 = 0x84
+pub const WM_NCPAINT: u32 = 0x85
+pub const WM_NCACTIVATE: u32 = 0x86
 pub const WM_NCMOUSEMOVE: u32 = 0xA0
 pub const WM_NCLBUTTONDOWN: u32 = 0xA1
 pub const WM_NCLBUTTONUP: u32 = 0xA2
@@ -412,8 +438,15 @@ pub const WM_LBUTTONUP: u32 = 0x202
 pub const WM_MBUTTONUP: u32 = 0x208
 pub const WM_XBUTTONUP: u32 = 0x20C
 pub const WM_DPICHANGED: u32 = 0x2E0
+pub const WM_COPYDATA: u32 = 0x4A
+pub const WM_SYSKEYUP: u32 = 0x105
+pub const WM_SYSCOMMAND: u32 = 0x112
+pub const WM_MOUSEWHEEL: u32 = 0x20A
+pub const WM_HOTKEY: u32 = 0x312
 /// A worker has news.
 pub const WM_NEWS: u32 = 0x8001
+/// Something happened to the icon next to the clock.
+pub const WM_TRAY: u32 = 0x8002
 
 pub const WS_CHILD: u32 = 0x4000_0000
 pub const WS_VISIBLE: u32 = 0x1000_0000
@@ -430,6 +463,7 @@ pub const LVM_GETSUBITEMRECT: u32 = 0x1038
 pub const LVM_ENSUREVISIBLE: u32 = 0x1013
 pub const LVM_REDRAWITEMS: u32 = 0x1015
 pub const LVM_GETEDITCONTROL: u32 = 0x1018
+pub const LVM_CANCELEDITLABEL: u32 = 0x10B3
 pub const LVM_DELETECOLUMN: u32 = 0x101C
 pub const LVM_GETCOLUMNWIDTH: u32 = 0x101D
 pub const LVM_SETCOLUMNWIDTH: u32 = 0x101E
@@ -498,6 +532,8 @@ pub const VK_SHIFT: i32 = 0x10
 pub const VK_CONTROL: i32 = 0x11
 pub const VK_MENU: i32 = 0x12
 pub const VK_ESCAPE: u64 = 0x1B
+pub const VK_PAGE_UP: u64 = 0x21
+pub const VK_PAGE_DOWN: u64 = 0x22
 pub const VK_LEFT: u64 = 0x25
 pub const VK_UP: u64 = 0x26
 pub const VK_RIGHT: u64 = 0x27
@@ -509,6 +545,9 @@ pub const VK_F4: u64 = 0x73
 pub const VK_F5: u64 = 0x74
 
 // ---- small helpers ----
+
+/// A place as the few calls want it that take it whole.
+pub fn Point.packed(p: Point) -> u64 { (p.y.to_i64().to_u64() << 32) | (p.x.to_i64().to_u64() & 0xFFFF_FFFF) }
 
 /// A copy of `units` that Windows may keep pointing at. Free it with `unpin`.
 pub fn pin(units: [u16]) -> u64 needs { Sys } {

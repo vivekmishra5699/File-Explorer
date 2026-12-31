@@ -230,6 +230,10 @@ pub struct Seeking {
     refused: u64 = 0
     /// Results whose files were deleted here.
     gone: model.Listing
+    /// The list hasn't been told about new results, or about files that are gone, because a name in
+    /// it is being edited.
+    late: bool = false
+    unmended: bool = false
 }
 
 pub fn Seeking.idle(serial: u64) -> Seeking { Seeking { serial, gone: model.Listing.of(.Results, []) } }
@@ -301,16 +305,32 @@ pub fn App.sought(mut a: App, serial: u64, got: Progress, done: bool) needs { Ui
     a.seek.took_ms = (std.perf.now_ns() - a.seek.begun) / MS
     if got.hits.len() > 0 {
         std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.hits.append(got.hits) }
-        // LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL
-        let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, a.row_count(), 3)
+        a.seek.late = true
     }
     if done {
         a.seek.running = false
         std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.waiting = false }
         if a.row_count() == 0 { let _ = Ui.invalidate(a.f.list, 0, 0) }
-        if a.names.order is .Some(_) { a.sort_hits() }
+        if a.names.order is .Some(_) { a.seek.late = true }
     }
+    a.catch_up_hits()
     a.show_status()
+}
+
+/// Shows results that came in, once no name in the list is being edited.
+pub fn App.catch_up_hits(mut a: App) needs { Ui, Sys } {
+    if !a.seek.late && !a.seek.unmended || a.name_open() { return }
+    let late = a.seek.late
+    let unmended = a.seek.unmended
+    a.seek.late = false
+    a.seek.unmended = false
+    if !a.seeking() { return }
+    if late {
+        // LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL
+        let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, a.row_count(), 3)
+        if !a.seek.running && a.names.order is .Some(_) { a.sort_hits() }
+    }
+    if unmended { a.drop_gone() }
 }
 
 /// Puts the results in the order of the clicked column, and keeps what is selected.
@@ -350,6 +370,12 @@ pub fn App.mend_hits(mut a: App, op: Op, outcome: Outcome) needs { Ui, Sys } {
         }
         let _ = Ui.invalidate(a.f.list, 0, 0)
     }
+    a.seek.unmended = true
+    a.catch_up_hits()
+}
+
+/// Takes results out whose files are gone, and brings back those whose files are there again.
+priv fn App.drop_gone(mut a: App) needs { Ui, Sys } {
     let rows = a.take_view()
     let gone = a.seek.gone.clone()
     let left = model.Listing.of(.Results, [])

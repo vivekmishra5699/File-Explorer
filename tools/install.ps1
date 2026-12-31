@@ -33,7 +33,7 @@ trap { Say "Install failed: $_"; exit 1 }
 if (-not $UserSid) { $UserSid = $me.User.Value }
 
 $window = Join-Path $folder 'fx.exe'
-if (Get-Process fx -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $window }) { throw 'Close Fast Explorer first.' }
+if (Get-Process fx -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $window }) { throw 'Close Fast Explorer first. If it stays in the background, right-click its icon next to the clock and choose Exit.' }
 
 # Stop an older copy. Only the one this script installed is touched.
 if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $task }

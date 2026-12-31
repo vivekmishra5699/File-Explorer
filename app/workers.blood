@@ -15,6 +15,13 @@ pub enum Job {
     Warm { path: str, generation: u64 }
     /// Copies, moves, renames or deletes.
     Operate { op: Op, undoing: bool }
+    /// Lists the programs in the Start menu.
+    Programs
+    /// Reads what was opened before with quick search, or writes it.
+    Recall { path: str }
+    Keep { path: str, data: Vec<u8> }
+    /// Looks whether files still exist.
+    Check { paths: Vec<Vec<u8>> }
 }
 
 pub enum News {
@@ -25,8 +32,13 @@ pub enum News {
     Failed { text: str }
     /// More results of a search through folders.
     Found { serial: u64, got: Progress, done: bool }
-    /// The letters of the names in an index.
-    Letters { generation: u64, letters: Vec<u64> }
+    /// The letters of the names in an index, and which folders are noisy.
+    Letters { generation: u64, letters: Vec<u64>, noise: Vec<u8> }
+    /// The programs in the Start menu, first without and then with their icons.
+    Programs { list: Vec<Program> }
+    Recalled { data: Vec<u8> }
+    /// The files that don't exist any more.
+    Gone { paths: Vec<Vec<u8>> }
     Operated { op: Op, outcome: Outcome, undoing: bool }
 }
 
@@ -179,12 +191,39 @@ priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { st
             let outcome = perform(desk.hwnd, op)
             tell(desk, news, .Operated { op: move op, outcome: move outcome, undoing })
         }
+        .Programs => {
+            let list = list_programs()
+            tell(desk, news, .Programs { list: list.clone() })
+            for p in mut list { p.icon = program_icon(p.id) }
+            tell(desk, news, .Programs { list: move list })
+        }
+        .Recall { path } => {
+            match try winapi.read_file(path, 1024 * 1024) { .Ok(data) => tell(desk, news, .Recalled { data: data.clone() }), .Err(_) => {} }
+        }
+        .Keep { path, data } => {
+            // The folder may be new. A new file first, so that a crash can't leave half of one.
+            let folder = model.parent(model.bytes_of(path)) ?? []
+            let _ = winapi.Kernel.create_directory(wide_name(folder), 0)
+            let fresh = "$path.new"
+            let written = try winapi.write_file(fresh, data)
+            if written is .Ok(_) { let _ = try winapi.replace_file(fresh, path) }
+        }
+        .Check { paths } => {
+            let gone: Vec<Vec<u8>> = []
+            for p in paths {
+                if Sys.attributes(wide_path(p)) != 0xFFFF_FFFF { continue }
+                // Only what is surely gone, not what can't be reached now: file or folder not found.
+                let code = winapi.Kernel.last_error()
+                if code == 2 || code == 3 { gone.push(p.clone()) }
+            }
+            if gone.len() > 0 { tell(desk, news, .Gone { paths: move gone }) }
+        }
     }
 }
 
 priv fn open_file(desk: Desk, news: std.sync.Channel<News>, path: Vec<u8>, place: Vec<u8>, verb: str) needs { Sys, winapi.Kernel } {
     let file = pin(wide_name(path))
-    let folder = pin(wide_name(place))
+    let folder = if place.len() == 0 { 0 } else { pin(wide_name(place)) }
     let word = if verb.is_empty() { 0 } else { pin(winapi.wide(verb)) }
     defer {
         unpin(file)
@@ -204,7 +243,7 @@ priv fn warm(desk: Desk, news: std.sync.Channel<News>, path: str, generation: u6
     read_through(path)
     let map = match move try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) { .Ok(m) => move m, .Err(_) => return }
     match try index.Index.open(map.view_of()) {
-        .Ok(ix) => tell(desk, news, .Letters { generation, letters: index.letters_of(ix) })
+        .Ok(ix) => tell(desk, news, .Letters { generation, letters: index.letters_of(ix), noise: index.noise_of(ix) })
         .Err(_) => {}
     }
     let _ = try std.ReadMap.close(move map)

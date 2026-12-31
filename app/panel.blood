@@ -1,0 +1,260 @@
+/// The quick search window: a box to type in and the few things that fit best under it. This file
+/// makes it and draws it; `quick.blood` decides what is in it.
+namespace app
+
+/// One thing quick search found, ready to be drawn.
+pub struct QuickRow {
+    name: Vec<u8>
+    detail: Vec<u8>
+    /// What it is, at the right.
+    kind: str
+    /// Its place in the system's icons. Below 0 it has a symbol from the icon font instead.
+    icon: i32 = -1
+    glyph: u32 = 0
+    overlay: u32 = 0
+    marks: Vec<(u64, u64)> = []
+    /// What Enter does.
+    act: str = "Open"
+    /// It has a place on disk, to show or copy.
+    file: bool = false
+    /// What its icon and type name are stored under, or nothing when they are known.
+    look: Vec<u8> = []
+}
+
+pub struct QuickView {
+    rows: Vec<QuickRow> = []
+    /// The one Enter opens.
+    at: u64 = 0
+    /// The first one that is visible.
+    top: u64 = 0
+    /// Said when there are no rows, or nothing.
+    message: str = ""
+    /// At the right end of the last line.
+    note: str = ""
+    /// These are things opened before, not results.
+    before: bool = false
+}
+
+const QUICK_WIDE: i32 = 720
+const QUICK_HEAD: i32 = 64
+const QUICK_ROW: i32 = 52
+const QUICK_FOOT: i32 = 36
+const QUICK_GAP: i32 = 7
+/// Rows that are visible at once.
+pub const QUICK_MOST: u64 = 8
+
+/// Makes the quick search window, which stays hidden. Returns its frame and the handle of what its
+/// callback finds.
+pub fn make_quick(main: Frame) -> (Frame, u64) needs { std.Unsafe, Ui, Sys, Paint, Smooth } {
+    let name = pin(winapi.wide("FastExplorerQuick"))
+    let instance = Ui.module(0)
+    let _ = Ui.register(WndClass { proc: Ui.quick_callback(), instance, cursor: Ui.load_cursor(0, 32512), brush: 0, name })
+    let f = Frame {
+        view: main.view, map: main.map, inbox: main.inbox, look: main.look, parts: main.parts, draw_icon: main.draw_icon
+        icons: main.icons, large_icons: main.large_icons, icon_size: main.icon_size, quick: std.hot.box_new<QuickView>(QuickView {})
+    }
+    // WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP | WS_CLIPCHILDREN | WS_THICKFRAME: the last one for
+    // the shadow. The window can't be sized.
+    f.top = Ui.create(0x88, winapi.wide("FastExplorerQuick"), winapi.wide("Quick search"), 0x8204_0000, 0, 0, 100, 100, 0, 0, instance, 0)
+    f.dpi = Ui.dpi(f.top).to_i32()
+    f.make_fonts()
+    // ES_AUTOHSCROLL
+    f.search = Ui.create(0, winapi.wide("Edit"), winapi.wide(""), WS_CHILD | WS_VISIBLE | 0x80, 0, 0, 10, 10, f.top, 13, instance, 0)
+    f.wear_quick()
+    let state = std.hot.box_new<Frame>(f)
+    let _ = Ui.set_long(f.top, -21, state.to_i64())
+    // SWP_FRAMECHANGED and nothing else
+    let _ = Ui.place(f.top, 0, 0, 0, 0, 0, 0x37)
+    (f, state)
+}
+
+/// Gives the window the colours in `look` and sizes that go with its screen.
+pub fn Frame.wear_quick(mut f: Frame) needs { Ui, Paint } {
+    dress_frame(f.top, f.look.dark)
+    f.parts.dress(f.search, f.look.dark)
+    if f.bar_brush != 0 { let _ = Paint.drop_object(f.bar_brush) }
+    f.bar_brush = Paint.brush(f.look.bar)
+    let _ = Ui.send(f.search, WM_SETFONT, f.big_font, 1)
+    let _ = Ui.send_text(f.search, EM_SETCUEBANNER, 1, winapi.wide("Search apps, files, folders and settings"))
+    let line = f.px(30)
+    let _ = Ui.move_window(f.search, f.px(58), (f.px(QUICK_HEAD) - line) / 2, f.px(QUICK_WIDE - 58 - 20), line, 1)
+}
+
+/// The size of the whole window for this many rows.
+pub fn Frame.quick_size(f: Frame, rows: u64, message: bool) -> (i32, i32) needs { Ui } {
+    let shown = if rows > QUICK_MOST { QUICK_MOST } else { rows }
+    let body = if shown > 0 { f.px(QUICK_ROW) * shown.to_i32() + f.px(QUICK_GAP * 2) } else if message { f.px(96) } else { 0 }
+    let edge = frame_edge(f)
+    (f.px(QUICK_WIDE) + edge * 2, f.px(QUICK_HEAD) + body + f.px(QUICK_FOOT) + edge)
+}
+
+/// The row at a height in the window.
+pub fn Frame.quick_row_at(f: Frame, v: QuickView, y: i32) -> Option<u64> {
+    let down = y - f.px(QUICK_HEAD) - f.px(QUICK_GAP)
+    if down < 0 { return .None }
+    let i = (down / f.px(QUICK_ROW)).to_u64()
+    if i >= QUICK_MOST || v.top + i >= v.rows.len() { return .None }
+    .Some(v.top + i)
+}
+
+@c_fn("fx_quick")
+pub fn quick_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Ui, Sys, Paint, Smooth } {
+        let state = Ui.get_long(h, -21).to_u64()
+        if state == 0 { return Ui.default(h, m, w, l) }
+        let f = std.hot.try_with_box<Frame, Frame>(state) { f => f } ?? Frame {}
+        if f.top == 0 { return Ui.default(h, m, w, l) }
+        match m {
+            WM_PAINT => {
+                paint_quick(f, h)
+                return 0
+            }
+            WM_ERASEBKGND => return 1
+            WM_CTLCOLOREDIT => {
+                let _ = Paint.text_color(w, f.look.ink)
+                let _ = Paint.back_color(w, f.look.bar)
+                return f.bar_brush.to_i64()
+            }
+            WM_NCCALCSIZE => { if w == 1 { return cover_title(f, l) } }
+            // Windows would draw an edge of its own over the top of ours.
+            WM_NCPAINT => return 0
+            WM_NCACTIVATE => return Ui.default(h, m, w, -1)
+            WM_NCHITTEST => {
+                // The edges would size the window: HTBORDER does nothing.
+                let usual = Ui.default(h, m, w, l)
+                return if usual == 1 { 1 } else { 18 }
+            }
+            WM_COMMAND => {
+                if l.to_u64() == f.search && (w >> 16).to_u32() == EN_CHANGE { note(f, Event { what: .QuickTyped }) }
+                return 0
+            }
+            WM_ACTIVATE => { if (w & 0xFFFF) == 0 { note(f, Event { what: .QuickLeft }) } }
+            WM_SETFOCUS => {
+                let _ = Ui.set_focus(f.search)
+                return 0
+            }
+            WM_MOUSEMOVE | WM_LBUTTONUP => {
+                note(f, Event { what: .QuickMouse, a: m.to_i64(), b: l.to_i16().to_i64(), c: (l >> 16).to_i16().to_i64() })
+                return 0
+            }
+            WM_SYSCOMMAND => {
+                // SC_KEYMENU: letting go of Alt after the shortcut would start the window's menu.
+                if (w & 0xFFF0) == 0xF100 { return 0 }
+            }
+            // The main loop looks at the scale itself each time the window opens.
+            WM_DPICHANGED => return 0
+            WM_CLOSE => {
+                note(f, Event { what: .QuickLeft })
+                return 0
+            }
+            _ => {}
+        }
+        Ui.default(h, m, w, l)
+    }
+}
+
+// ---- drawing ----
+
+priv fn paint_quick(f: Frame, h: u64) needs { Ui, Paint, Smooth } {
+    let s = Sheet.begin(h)
+    let dc = s.dc
+    let p = f.look
+    let old = Paint.choose(dc, f.glyphs)
+    let head = f.px(QUICK_HEAD)
+    let foot = s.high - f.px(QUICK_FOOT)
+    fill(dc, Rect { left: 0, top: 0, right: s.wide, bottom: s.high }, p.bar)
+    draw_glyph(dc, 0xE721, Rect { left: f.px(16), top: f.px(2), right: f.px(52), bottom: head }, p.accent_ink)
+    let _ = std.hot.try_with_box<QuickView, ()>(f.quick) { v =>
+        if v.rows.len() > 0 || !v.message.is_empty() { fill(dc, Rect { left: 0, top: head, right: s.wide, bottom: head + 1 }, p.line) }
+        let shown = if v.rows.len() - v.top > QUICK_MOST { QUICK_MOST } else { v.rows.len() - v.top }
+        for i in 0..shown {
+            let y = head + f.px(QUICK_GAP) + f.px(QUICK_ROW) * i.to_i32()
+            draw_quick_row(f, dc, v.rows[v.top + i], Rect { left: f.px(8), top: y, right: s.wide - f.px(12), bottom: y + f.px(QUICK_ROW) }, v.top + i == v.at)
+        }
+        if v.rows.len() > QUICK_MOST {
+            // Where the visible rows are among all of them.
+            let whole = f.px(QUICK_ROW) * QUICK_MOST.to_i32()
+            let long = whole * QUICK_MOST.to_i32() / v.rows.len().to_i32()
+            let from = head + f.px(QUICK_GAP) + whole * v.top.to_i32() / v.rows.len().to_i32()
+            round_box(dc, Rect { left: s.wide - f.px(8), top: from, right: s.wide - f.px(4), bottom: from + long }, f.px(2), mix(p.bar, p.ink, 28))
+        }
+        if v.rows.len() == 0 && !v.message.is_empty() {
+            let _ = Paint.choose(dc, f.mid_font)
+            let _ = Paint.text_color(dc, p.dim)
+            draw_text(dc, std.bytes.of_str(v.message), Rect { left: f.px(20), top: head, right: s.wide - f.px(20), bottom: foot }, .Middle)
+        }
+        draw_quick_foot(f, dc, v, Rect { left: 0, top: foot, right: s.wide, bottom: s.high })
+    }
+    // The edge Windows leaves to us, as there is no title bar.
+    fill(dc, Rect { left: 0, top: 0, right: s.wide, bottom: 1 }, mix(p.bar, p.ink, 24))
+    let _ = Paint.choose(dc, old)
+    s.finish()
+}
+
+priv fn draw_quick_row(f: Frame, dc: u64, row: QuickRow, r: Rect, picked: bool) needs { Ui, Paint, Smooth } {
+    let p = f.look
+    if picked { round_box(dc, Rect { left: r.left, top: r.top + 1, right: r.right, bottom: r.bottom - 1 }, f.px(6), p.picked) }
+    // SM_CXICON
+    let size = Ui.metric(11)
+    let middle = (r.top + r.bottom) / 2
+    if row.icon >= 0 {
+        let _ = Paint.icon(f.draw_icon, f.large_icons, row.icon, dc, r.left + f.px(26) - size / 2, middle - size / 2, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 1 | row.overlay)
+    } else {
+        let side = f.px(32)
+        let tile = Rect { left: r.left + f.px(26) - side / 2, top: middle - side / 2, right: r.left + f.px(26) + side / 2, bottom: middle + side / 2 }
+        round_box(dc, tile, f.px(7), p.accent)
+        let old = Paint.choose(dc, f.glyphs)
+        draw_glyph(dc, row.glyph, tile, 0xFF_FFFF)
+        let _ = Paint.choose(dc, old)
+    }
+    let _ = Paint.choose(dc, f.font)
+    let kind = std.bytes.of_str(row.kind)
+    let wide = if kind.len() > 0 { text_width(dc, kind) } else { 0 }
+    let _ = Paint.text_color(dc, p.dim)
+    draw_text(dc, kind, Rect { left: r.right - f.px(14) - wide, top: r.top, right: r.right - f.px(14), bottom: r.bottom }, .Right)
+    let text = Rect { left: r.left + f.px(56), top: r.top + f.px(6), right: r.right - f.px(30) - wide, bottom: r.top + f.px(28) }
+    if row.detail.len() > 0 {
+        draw_text(dc, row.detail, Rect { left: text.left, top: r.top + f.px(28), right: text.right, bottom: r.bottom - f.px(6) }, .Left)
+    } else {
+        text.top = r.top
+        text.bottom = r.bottom
+    }
+    let _ = Paint.choose(dc, f.mid_font)
+    draw_marked(dc, row.name, row.marks, text, p.ink, p.accent_ink)
+}
+
+/// The keys that do something with the marked row, and how much was found.
+priv fn draw_quick_foot(f: Frame, dc: u64, v: QuickView, r: Rect) needs { Paint, Smooth } {
+    let p = f.look
+    fill(dc, r, mix(p.bar, p.ink, 4))
+    fill(dc, Rect { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 }, p.line)
+    let _ = Paint.choose(dc, f.font)
+    let x = f.px(14)
+    if v.at < v.rows.len() {
+        x = draw_key(f, dc, x, r, "Enter", v.rows[v.at].act)
+        if v.rows[v.at].file {
+            x = draw_key(f, dc, x, r, "Ctrl+Enter", "Show in folder")
+            x = draw_key(f, dc, x, r, "Ctrl+C", "Copy path")
+        }
+        if v.before { x = draw_key(f, dc, x, r, "Del", "Forget") }
+    }
+    x = draw_key(f, dc, x, r, "Esc", "Close")
+    let _ = Paint.text_color(dc, p.dim)
+    draw_text(dc, std.bytes.of_str(v.note), Rect { left: x, top: r.top, right: r.right - f.px(16), bottom: r.bottom }, .Right)
+}
+
+/// Draws the name of a key in a small box and what it does. Returns where the next one goes.
+priv fn draw_key(f: Frame, dc: u64, x: i32, r: Rect, key: str, does: str) -> i32 needs { Paint, Smooth } {
+    let p = f.look
+    let wide = text_width(dc, std.bytes.of_str(key)) + f.px(10)
+    let middle = (r.top + r.bottom) / 2
+    let cap = Rect { left: x, top: middle - f.px(9), right: x + wide, bottom: middle + f.px(10) }
+    framed_box(dc, cap, f.px(4), p.field, p.edge, 1)
+    let _ = Paint.text_color(dc, p.ink)
+    draw_text(dc, std.bytes.of_str(key), cap, .Middle)
+    let from = cap.right + f.px(6)
+    let long = text_width(dc, std.bytes.of_str(does))
+    let _ = Paint.text_color(dc, p.dim)
+    draw_text(dc, std.bytes.of_str(does), Rect { left: from, top: r.top, right: from + long, bottom: r.bottom }, .Left)
+    from + long + f.px(16)
+}

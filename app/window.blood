@@ -25,6 +25,7 @@ pub struct Frame {
     split: i32 = 220
     font: u64 = 0
     big_font: u64 = 0
+    mid_font: u64 = 0
     glyphs: u64 = 0
     small_glyphs: u64 = 0
     tiny_glyphs: u64 = 0
@@ -34,6 +35,10 @@ pub struct Frame {
     map: u64 = 0
     inbox: u64 = 0
     bar: u64 = 0
+    /// What the quick search window shows, a `QuickView`. Only in that window's own frame.
+    quick: u64 = 0
+    /// The message Windows sends when the taskbar is new and has lost its small icons.
+    taskbar: u32 = 0
     /// The shell menu that is open, which draws some of its own items.
     menu: u64 = 0
     /// For drawing icons: the system's small and large ones, their size, and what draws one.
@@ -78,6 +83,18 @@ pub enum What {
     /// `a` is whether the window came to the front, `b` what had the keyboard.
     Activated
     CloseWanted
+    /// The shortcut for quick search was pressed.
+    QuickWanted
+    QuickTyped
+    /// Another window came to the front of quick search.
+    QuickLeft
+    /// `a` is the message, `b` and `c` the place in the quick search window.
+    QuickMouse
+    /// `a` is what the mouse did on the icon next to the clock.
+    Tray
+    TrayLost
+    /// Another start of this program passed on the folder in `text`.
+    HandedOver
 }
 
 pub struct Event { what: What, a: i64 = 0, b: i64 = 0, c: i64 = 0, text: Vec<u8> = [] }
@@ -87,7 +104,7 @@ pub struct Inbox { events: Vec<Event> = [] }
 pub fn Frame.px(f: Frame, n: i32) -> i32 { n * f.dpi / 96 }
 
 /// Notes an event down for the main loop. A run of the same changes counts once.
-fn note(f: Frame, move e: Event) {
+pub fn note(f: Frame, move e: Event) {
     let _ = std.hot.try_with_box_mut<Inbox, ()>(f.inbox) { mut box =>
         let n = box.events.len()
         let once = e.what == .SelectionChanged || e.what == .SearchTyped || e.what == .Resized
@@ -256,25 +273,28 @@ pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 note(f, Event { what: .CloseWanted })
                 return 0
             }
+            WM_HOTKEY => note(f, Event { what: .QuickWanted })
+            WM_TRAY => note(f, Event { what: .Tray, a: l & 0xFFFF })
+            WM_COPYDATA => return take_parcel(f, l.to_u64())
             WM_DESTROY => {
                 Ui.quit(0)
                 return 0
             }
-            _ => {}
+            _ => if m == f.taskbar { note(f, Event { what: .TrayLost }) }
         }
         Ui.default(h, m, w, l)
     }
 }
 
 /// How far a maximized window reaches past the screen on each side.
-priv fn frame_edge(f: Frame) -> i32 needs { Ui } {
+pub fn frame_edge(f: Frame) -> i32 needs { Ui } {
     // SM_CYSIZEFRAME + SM_CXPADDEDBORDER
     Ui.metric_for(33, f.dpi.to_u32()) + Ui.metric_for(92, f.dpi.to_u32())
 }
 
 /// Gives the window's own area the place of the title bar. The other three sides stay as they are,
 /// with their shadow and the edges to pull at.
-priv fn cover_title(f: Frame, l: i64) -> i64 needs { std.Unsafe, Ui } {
+pub fn cover_title(f: Frame, l: i64) -> i64 needs { std.Unsafe, Ui } {
     let at = std.ffi.MutPtr.from_raw<Rect>(l.to_u64())
     let before = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
     let _ = Ui.default(f.top, WM_NCCALCSIZE, 1, l)
@@ -479,6 +499,7 @@ pub fn make_window(mut f: Frame) -> u64 needs { std.Unsafe, Ui, Sys, Paint, Smoo
     // CW_USEDEFAULT for the position
     f.top = Ui.create(0, winapi.wide("FastExplorer"), winapi.wide("Fast Explorer"), WS_TOP, -2147483648, 0, 100, 100, 0, 0, instance, 0)
     f.dpi = Ui.dpi(f.top).to_i32()
+    f.taskbar = Ui.message_number(winapi.wide("TaskbarCreated"))
     f.make_fonts()
 
     // ES_AUTOHSCROLL. The path is only typed in when it is clicked, so its box starts out hidden.
@@ -551,7 +572,7 @@ pub fn Frame.wear_look(mut f: Frame) needs { Ui, Paint } {
 }
 
 /// The message font of this PC, and fonts with the symbols, in the sizes that are used.
-priv fn Frame.make_fonts(mut f: Frame) needs { Ui } {
+pub fn Frame.make_fonts(mut f: Frame) needs { Ui } {
     let metrics: Vec<u8> = Vec.filled(504, 0)
     std.bytes.store_u32_le_slice(mut metrics, 0, 504)
     // SPI_GETNONCLIENTMETRICS
@@ -560,6 +581,8 @@ priv fn Frame.make_fonts(mut f: Frame) needs { Ui } {
     f.font = Ui.font_from(font)
     std.bytes.store_u32_le_slice(mut font, 0, (-f.px(22)).to_u32())
     f.big_font = Ui.font_from(font)
+    std.bytes.store_u32_le_slice(mut font, 0, (-f.px(15)).to_u32())
+    f.mid_font = Ui.font_from(font)
     let name = winapi.wide("Segoe MDL2 Assets")
     for i in 0..32u64 { std.bytes.store_u16_le_slice(mut font, 28 + i * 2, if i < name.len() { name[i] } else { 0 }) }
     // ANTIALIASED_QUALITY: the symbols would get coloured edges otherwise.
@@ -591,7 +614,7 @@ priv fn Frame.scale_controls(f: Frame) needs { Ui } {
 
 /// Uses new fonts and sizes after the window moved to a screen with another scale.
 pub fn Frame.rescale(mut f: Frame) needs { Ui } {
-    let old = [f.font, f.big_font, f.glyphs, f.small_glyphs, f.tiny_glyphs, f.big_glyphs]
+    let old = [f.font, f.big_font, f.mid_font, f.glyphs, f.small_glyphs, f.tiny_glyphs, f.big_glyphs]
     f.make_fonts()
     f.set_fonts()
     f.scale_controls()

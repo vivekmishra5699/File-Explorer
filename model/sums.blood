@@ -34,7 +34,7 @@ priv fn Reader.sum(mut r: Reader) -> f64 {
 priv fn Reader.product(mut r: Reader) -> f64 {
     let v = r.power()
     loop {
-        if r.takes(b"*") || r.takes(b"x") || r.takes(b"of ") || r.takes(b"\xC3\x97") {
+        if r.takes(b"*") || r.takes(b"x") || r.takes(b"of") || r.takes(b"\xC3\x97") {
             r.signs += 1
             v = v * r.power()
         } else if r.takes(b"/") || r.takes(b"\xC3\xB7") {

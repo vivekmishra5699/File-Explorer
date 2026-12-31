@@ -40,9 +40,12 @@ pub const SCOPE_INSIDE_FILES: i64 = 2
 
 const LOOK_EVERY: u64 = 200 * MS
 const CHECK_EVERY: u64 = 3000 * MS
+/// The same while the program rests in the background and nobody looks.
+const LOOK_RESTING: u64 = 3000 * MS
+const CHECK_RESTING: u64 = 15_000 * MS
 const SCOPE_EVERY: u64 = 1000 * MS
 /// Looking through this many results takes about as long as searching everything again.
-const NARROW_LIMIT: u64 = 60_000
+pub const NARROW_LIMIT: u64 = 60_000
 /// Most of a log to take in at once, so the window never waits long for it.
 const LOG_STEP: u64 = 2 * 1024 * 1024
 
@@ -92,11 +95,13 @@ pub fn App.open_names(mut a: App) -> bool needs { Sys, winapi.Kernel, std.sys.Fs
     true
 }
 
-/// Takes the letters of the names in the open index, which make searches faster.
-pub fn App.learn_letters(a: App, generation: u64, move letters: Vec<u64>) {
+/// Takes the letters of the names in the open index, which make searches faster, and its noisy
+/// folders, which come last in quick search.
+pub fn App.learn_letters(a: App, generation: u64, move letters: Vec<u64>, move noise: Vec<u8>) {
     if generation != a.names.generation { return }
     let v = a.take_view()
     v.overlay.letters = move letters
+    v.overlay.noise = move noise
     a.put_view(move v)
 }
 
@@ -135,9 +140,12 @@ priv fn App.read_log(mut a: App) -> bool needs { Sys, winapi.Kernel, std.tasks.T
 /// Keeps the index current. Called whenever the main loop wakes up.
 pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, std.tasks.Tasks } {
     let now = std.perf.now_ns()
+    let quiet = a.resting && !a.quick.open
+    let editing = a.name_open()
     if now >= a.names.next_check {
-        a.names.next_check = now + CHECK_EVERY
-        if a.open_names() {
+        a.names.next_check = now + if quiet { CHECK_RESTING } else { CHECK_EVERY }
+        // Not while a name is being edited: another index means other results.
+        if !editing && a.open_names() {
             a.names.next_look = 0
             a.show_count()
             // The results on screen are numbers in the old index.
@@ -146,14 +154,12 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
     }
     if a.names.ready() && now >= a.names.next_look {
         let more = a.read_log()
-        a.names.next_look = if more { 0 } else { now + LOOK_EVERY }
+        a.names.next_look = if more { 0 } else { now + if quiet { LOOK_RESTING } else { LOOK_EVERY } }
     }
     if a.names.ready() && now >= a.names.next_scope && a.tabs.len() > 0 {
         a.prepare_scope()
         a.names.next_scope = now + SCOPE_EVERY
     }
-    // Not while a name is being edited.
-    let editing = Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0
     if a.names.disturbed && now >= a.names.next_rerun && !editing && a.searching() {
         a.names.disturbed = false
         a.run_search(true)

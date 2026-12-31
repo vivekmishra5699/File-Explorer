@@ -249,7 +249,7 @@ priv fn paint_head(f: Frame, h: u64) needs { std.Unsafe, Ui, Sys, Paint, Smooth 
     let n = Ui.send(h, 0x1200, 0, 0).to_u64()
     let on = Point {}
     let _ = Ui.cursor_at(mut on)
-    let inside = Ui.window_at(on) == h
+    let inside = Ui.window_at(on.packed()) == h
     let _ = Ui.to_client(h, mut on)
     for i in 0..n {
         let r = Rect {}
