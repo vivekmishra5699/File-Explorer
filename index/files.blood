@@ -1,0 +1,18 @@
+/// The names of the files the two programs share, all in one folder.
+///
+/// `current` holds the number of the newest snapshot. `names-N.fxi` is that snapshot and
+/// `names-N.log` the changes since. A new snapshot gets a new number, so nobody ever reads a file
+/// that is being rewritten.
+namespace index
+
+pub fn current_file(folder: str) -> str { "$folder\\current" }
+
+pub fn snapshot_file(folder: str, generation: u64) -> str { "$folder\\names-$generation.fxi" }
+
+pub fn log_file(folder: str, generation: u64) -> str { "$folder\\names-$generation.log" }
+
+/// The snapshot number in `current`, or nothing when the file makes no sense.
+pub fn read_current(data: [u8]) -> Option<u64> {
+    if data.len() == 0 || data.len() > 20 { return .None }
+    (try std.num.parse_u64(std.text.from_utf8_lossy(data))).ok()
+}

@@ -1,0 +1,15 @@
+/// `winapi`: the Windows calls both programs use, with small helpers around them.
+Package {
+    name: "winapi"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "CloseHandle", "CreateDirectoryW", "CreateFileW", "CreateProcessW", "DeleteFileW", "DeviceIoControl",
+            "FindClose", "FindFirstFileW", "FindNextFileW", "GetDriveTypeW", "GetExitCodeProcess",
+            "GetFileInformationByHandle", "GetFileSizeEx", "GetLastError", "GetLogicalDrives",
+            "GetModuleFileNameW", "GetSystemTimeAsFileTime", "GetVolumeInformationW", "MoveFileExW", "ReadFile",
+            "SetFilePointerEx", "Sleep", "WaitForSingleObject", "WriteFile",
+        ]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

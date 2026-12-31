@@ -15,7 +15,7 @@ pub const NAME_PADDING: u64 = 64
 /// One step of the table that maps a position in the names to an entry.
 pub const NAME_BLOCK: u64 = 1024
 
-const HEADER_SIZE: u64 = 4096
+pub const HEADER_SIZE: u64 = 4096
 const SECTIONS_AT: u64 = 64
 const VOLUMES_AT: u64 = 1024
 const VOLUME_SIZE: u64 = 64
@@ -497,33 +497,51 @@ priv fn section(data: [u8], which: u64, want: u64) -> [u8] from { data } fails {
     data[at..at + len]
 }
 
-/// Checks the header and finds the columns. Costs the same however large the index is.
-pub fn Index.open(data: [u8]) -> Index from { data } fails { BadSnapshot } {
+/// The start of an index file.
+pub struct Header {
+    count: u64
+    generation: u64
+    built_at: u64
+    file_len: u64
+    volumes: Vec<VolumeInfo>
+}
+
+/// Reads the header alone. `data` needs only the first `HEADER_SIZE` bytes of the file.
+pub fn Header.read(data: [u8]) -> Header fails { BadSnapshot } {
     if data.len() < HEADER_SIZE { fail BadSnapshot { why: "the file is too short" } }
     if std.bytes.load_u64_le(data, 0) != SNAPSHOT_MAGIC { fail BadSnapshot { why: "not an index file" } }
     if std.bytes.load_u32_le(data, 8) != SNAPSHOT_VERSION { fail BadSnapshot { why: "written by another version" } }
-    if std.bytes.load_u64_le(data, 40) != data.len() { fail BadSnapshot { why: "the file is incomplete" } }
-    let count = std.bytes.load_u32_le(data, 12).to_u64()
     let volume_count = std.bytes.load_u32_le(data, 32).to_u64()
     if volume_count > MAX_VOLUMES { fail BadSnapshot { why: "too many drives" } }
     let volumes: Vec<VolumeInfo> = []
-    let slots: u64 = 0
     for i in 0..volume_count {
         let at = VOLUMES_AT + i * VOLUME_SIZE
-        let v = VolumeInfo {
+        volumes.push(VolumeInfo {
             letter: data[at]
             first_slot: std.bytes.load_u32_le(data, at + 4), slots: std.bytes.load_u32_le(data, at + 8)
             journal: std.bytes.load_u64_le(data, at + 16), next_usn: std.bytes.load_u64_le(data, at + 24)
             serial: std.bytes.load_u64_le(data, at + 32)
-        }
-        slots = v.first_slot.to_u64() + v.slots.to_u64()
-        volumes.push(v)
+        })
     }
+    Header {
+        count: std.bytes.load_u32_le(data, 12).to_u64()
+        generation: std.bytes.load_u64_le(data, 16), built_at: std.bytes.load_u64_le(data, 24)
+        file_len: std.bytes.load_u64_le(data, 40), volumes: move volumes
+    }
+}
+
+/// Checks the header and finds the columns. Costs the same however large the index is.
+pub fn Index.open(data: [u8]) -> Index from { data } fails { BadSnapshot } {
+    let h = Header.read(data)?
+    if h.file_len != data.len() { fail BadSnapshot { why: "the file is incomplete" } }
+    let count = h.count
+    let slots: u64 = 0
+    for v in h.volumes { slots = v.first_slot.to_u64() + v.slots.to_u64() }
     Index {
         count
-        generation: std.bytes.load_u64_le(data, 16)
-        built_at: std.bytes.load_u64_le(data, 24)
-        volumes: move volumes
+        generation: h.generation
+        built_at: h.built_at
+        volumes: h.volumes.clone()
         names: section(data, S_NAMES, NAME_PADDING)?
         starts: section(data, S_STARTS, (count + 1) * 4)?
         parents: section(data, S_PARENTS, count * 4)?

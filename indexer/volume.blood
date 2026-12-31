@@ -1,0 +1,279 @@
+/// One NTFS drive, read below the file system: its file table and its change journal.
+namespace indexer
+
+const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064
+const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x0009_0068
+const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB
+const FSCTL_CREATE_USN_JOURNAL: u32 = 0x0009_00E7
+const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4
+
+const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179
+const CHUNK: u64 = 4 * 1024 * 1024
+/// Recent changes may not have reached the disk when the file table is read, so following starts
+/// this many journal bytes earlier. Replaying a change twice does no harm.
+const JOURNAL_SLACK: u64 = 2 * 1024 * 1024
+
+const REASON_DATA: u32 = 0x0000_0007
+const REASON_NAMES: u32 = 0x0001_3300
+const REASON_BASIC_INFO: u32 = 0x0000_8000
+const REASON_REPARSE: u32 = 0x0010_0000
+const REASON_CLOSE: u32 = 0x8000_0000
+
+/// How a drive is laid out.
+@derive(Copy)
+pub struct Geometry {
+    letter: u8
+    serial: u64
+    cluster: u64
+    record: u64
+    table_bytes: u64
+    table_start: u64
+}
+
+@derive(Copy)
+pub struct Journal { id: u64, first: u64, next: u64 }
+
+/// The device path of a drive, such as `\\.\C:`.
+pub fn device_path(letter: u8) -> str {
+    let b: Vec<u8> = ['\\', '\\', '.', '\\', letter, ':']
+    std.text.from_utf8_lossy(b)
+}
+
+/// Opens a drive for raw reading. Only administrators can.
+pub fn open_volume(letter: u8) -> u64 needs { winapi.Kernel } fails { winapi.WinError } {
+    winapi.open_file(device_path(letter), winapi.GENERIC_READ, winapi.SHARE_ALL, winapi.OPEN_EXISTING, 0)?
+}
+
+priv fn control(h: u64, code: u32, input: [u8], mut out: [u8]) -> u64 needs { winapi.Kernel } fails { winapi.WinError } {
+    let got: u32 = 0
+    let room = out.len().to_u32()
+    if winapi.Kernel.control(h, code, input, input.len().to_u32(), mut out, room, mut got, 0) == 0 {
+        fail winapi.WinError { what: "drive request ${code}", code: winapi.Kernel.last_error() }
+    }
+    got.to_u64()
+}
+
+pub fn read_geometry(h: u64, letter: u8) -> Geometry needs { winapi.Kernel } fails { winapi.WinError } {
+    let out: Vec<u8> = Vec.filled(128, 0)
+    let none: Vec<u8> = []
+    let _ = control(h, FSCTL_GET_NTFS_VOLUME_DATA, none, mut out)?
+    let cluster = std.bytes.load_u32_le(out, 44).to_u64()
+    Geometry {
+        letter, serial: std.bytes.load_u64_le(out, 0), cluster
+        record: std.bytes.load_u32_le(out, 48).to_u64()
+        table_bytes: std.bytes.load_u64_le(out, 56)
+        table_start: std.bytes.load_u64_le(out, 64) * cluster
+    }
+}
+
+/// The drive's change journal, switched on first if it is off.
+pub fn query_journal(h: u64) -> Journal needs { winapi.Kernel } fails { winapi.WinError } {
+    let out: Vec<u8> = Vec.filled(80, 0)
+    let none: Vec<u8> = []
+    try {
+        let _ = control(h, FSCTL_QUERY_USN_JOURNAL, none, mut out)?
+    } catch {
+        winapi.WinError { code, .. } if code == ERROR_JOURNAL_NOT_ACTIVE => {
+            let wish: Vec<u8> = []
+            wish.push_u64_le(32 * 1024 * 1024)
+            wish.push_u64_le(4 * 1024 * 1024)
+            let nothing: Vec<u8> = []
+            let _ = control(h, FSCTL_CREATE_USN_JOURNAL, wish, mut nothing)?
+            let _ = control(h, FSCTL_QUERY_USN_JOURNAL, none, mut out)?
+        }
+        _ => ?
+    }
+    Journal { id: std.bytes.load_u64_le(out, 0), first: std.bytes.load_u64_le(out, 8), next: std.bytes.load_u64_le(out, 16) }
+}
+
+/// One read of the journal: the records, and the position after them.
+pub struct JournalPage { next: u64, data: Vec<u8> }
+
+pub fn read_journal(h: u64, id: u64, from: u64, room: u64) -> JournalPage needs { winapi.Kernel } fails { winapi.WinError } {
+    let ask: Vec<u8> = []
+    ask.push_u64_le(from)
+    ask.push_u32_le(0xFFFF_FFFF)
+    ask.push_u32_le(0)
+    ask.push_u64_le(0)
+    ask.push_u64_le(0)
+    ask.push_u64_le(id)
+    let out: Vec<u8> = Vec.filled(room, 0)
+    let got = control(h, FSCTL_READ_USN_JOURNAL, ask, mut out)?
+    out.truncate(got)
+    if got < 8 { return JournalPage { next: from, data: [] } }
+    JournalPage { next: std.bytes.load_u64_le(out, 0), data: move out }
+}
+
+/// A position a little before `j.next` that the journal accepts as a starting point.
+priv fn start_with_slack(h: u64, j: Journal) -> u64 needs { winapi.Kernel } fails { winapi.WinError } {
+    let goal = if j.next > j.first + JOURNAL_SLACK { j.next - JOURNAL_SLACK } else { j.first }
+    let at = j.first
+    while at < goal {
+        let page = read_journal(h, j.id, at, 1024 * 1024)?
+        if page.next > goal || page.next == at { break }
+        at = page.next
+    }
+    at
+}
+
+/// The files a journal page says changed, without repeats. Files written to are reported once
+/// they are closed. `skip_folder` is the index's own folder, whose changes would never end.
+pub fn changed_records(page: JournalPage, skip_folder: Option<u32>, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let at: u64 = 8
+    while at + 60 <= page.data.len() {
+        let len = std.bytes.load_u32_le(page.data, at).to_u64()
+        if len < 60 || at + len > page.data.len() { break }
+        if std.bytes.load_u16_le(page.data, at + 4) == 2 {
+            let record = (std.bytes.load_u64_le(page.data, at + 8) & 0xFFFF_FFFF_FFFF).to_u32()
+            let parent = (std.bytes.load_u64_le(page.data, at + 16) & 0xFFFF_FFFF_FFFF).to_u32()
+            let reason = std.bytes.load_u32_le(page.data, at + 40)
+            let names = (reason & REASON_NAMES) != 0
+            let closed = (reason & REASON_CLOSE) != 0 && (reason & (REASON_DATA | REASON_BASIC_INFO | REASON_REPARSE)) != 0
+            let ours = if skip_folder is .Some(f) { parent == f } else { false }
+            if (names || closed) && !ours && record >= index.FIRST_USER_RECORD && seen.insert(record) { out.push(record) }
+        }
+        at += len
+    }
+}
+
+// ---- one file at a time, for changes ----
+
+/// NTFS's own copy of one record, or nothing when that record isn't in use.
+priv fn live_record(h: u64, g: Geometry, record: u32) -> Option<Vec<u8>> needs { winapi.Kernel } {
+    let ask: Vec<u8> = []
+    ask.push_u64_le(record.to_u64())
+    let out: Vec<u8> = Vec.filled(16 + g.record, 0)
+    match try control(h, FSCTL_GET_NTFS_FILE_RECORD, ask, mut out) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    // When the record is free, NTFS answers with the nearest one before it.
+    if (std.bytes.load_u64_le(out, 0) & 0xFFFF_FFFF_FFFF) != record.to_u64() { return .None }
+    .Some(out.view_of()[12..12 + g.record].to_vec())
+}
+
+/// The current state of one file.
+pub fn read_change(h: u64, g: Geometry, record: u32) -> index.Change needs { winapi.Kernel } {
+    let p = index.Parsed.new()
+    if live_record(h, g, record) is .Some(found) {
+        let rec = found.clone()
+        index.parse_live_record(mut rec, record, mut p)
+        let list = attribute_list(h, g, rec)
+        if list.len() > 0 && p.files.len() > 0 {
+            let more = index.listed_records(list, index.KIND_NAME)
+            for r in index.listed_records(list, index.KIND_DATA) { if !more.contains(r) { more.push(r) } }
+            for r in more {
+                if r == record { continue }
+                if live_record(h, g, r) is .Some(piece) {
+                    let bytes = piece.clone()
+                    index.parse_live_record(mut bytes, r, mut p)
+                }
+            }
+            // A piece may have been handed to another file since the list was read.
+            p.names.retain { n => n.record == record }
+            p.sizes.retain { s => s.record == record }
+            p.files.retain { f => f.record == record }
+        }
+    }
+    if p.files.len() == 0 { return index.Change { record, names: [] } }
+    index.change_of(record, p)
+}
+
+/// The list of a record's extension records. Usually empty; sometimes stored elsewhere on the disk.
+priv fn attribute_list(h: u64, g: Geometry, rec: [u8]) -> Vec<u8> needs { winapi.Kernel } {
+    let here = index.resident_attribute_list(rec)
+    if here.len() > 0 { return here }
+    let .Some(stored) = index.stored_attribute_list(rec) else { return [] }
+    if stored.len > 1024 * 1024 { return [] }
+    let out: Vec<u8> = []
+    for e in stored.extents {
+        if e.sparse || e.count * g.cluster > 1024 * 1024 { return [] }
+        let part: Vec<u8> = Vec.filled(e.count * g.cluster, 0)
+        match try winapi.read_at(h, e.start * g.cluster, mut part) {
+            .Ok(_) => out.push_bytes(part)
+            .Err(_) => return []
+        }
+    }
+    if out.len() > stored.len { out.truncate(stored.len) }
+    out
+}
+
+// ---- the whole table, for the first scan ----
+
+/// A piece of the file table: where it is on the disk and which record it starts with.
+@derive(Copy)
+priv struct Piece { disk_at: u64, len: u64, first_record: u32 }
+
+/// Finds every piece of `$MFT`. Record 0 describes it, with help from more records when the table
+/// is in very many pieces.
+priv fn table_pieces(h: u64, g: Geometry) -> Vec<Piece> needs { winapi.Kernel } fails { winapi.WinError } {
+    let rec: Vec<u8> = Vec.filled(g.record, 0)
+    let _ = winapi.read_at(h, g.table_start, mut rec)?
+    let _ = index.apply_fixups(mut rec)
+    let runs: Vec<index.Stored> = []
+    if index.stored_data(rec) is .Some(first) { runs.push(first.clone()) }
+    for r in index.listed_records(attribute_list(h, g, rec), index.KIND_DATA) {
+        if r == 0 { continue }
+        if live_record(h, g, r) is .Some(found) {
+            let more = found.clone()
+            let _ = index.apply_fixups(mut more)
+            if index.stored_data(more) is .Some(s) { runs.push(s.clone()) }
+        }
+    }
+    let out: Vec<Piece> = []
+    let covered: u64 = 0
+    for s in runs {
+        let at = s.first_cluster * g.cluster
+        for e in s.extents {
+            let len = e.count * g.cluster
+            let end = if at + len < g.table_bytes { at + len } else { g.table_bytes }
+            let from = at
+            while from < end && !e.sparse {
+                let n = if end - from < CHUNK { end - from } else { CHUNK }
+                out.push(Piece { disk_at: e.start * g.cluster + (from - at), len: n, first_record: (from / g.record).to_u32() })
+                covered += n
+                from += n
+            }
+            at += len
+        }
+    }
+    if covered < g.table_bytes {
+        fail winapi.WinError { what: "found only $covered of ${g.table_bytes} bytes of the file table on ${device_path(g.letter)}", code: 0 }
+    }
+    out
+}
+
+priv fn read_piece(g: Geometry, p: Piece) -> Option<index.Parsed> needs { winapi.Kernel } {
+    // Each piece opens the drive again, so reads from different threads don't wait for each other.
+    let h = match try open_volume(g.letter) { .Ok(h) => h, .Err(_) => return .None }
+    defer { let _ = winapi.Kernel.close(h) }
+    let sectors = (p.len + 4095) / 4096 * 4096
+    let data: Vec<u8> = Vec.filled(sectors, 0)
+    let got = match try winapi.read_at(h, p.disk_at, mut data) { .Ok(n) => n, .Err(_) => return .None }
+    if got < p.len { return .None }
+    let out = index.Parsed.new()
+    out.text.reserve_u8(p.len / 32)
+    for i in 0..p.len / g.record {
+        index.parse_record(mut data.items.slice_mut(i * g.record, (i + 1) * g.record), p.first_record + i.to_u32(), mut out)
+    }
+    .Some(move out)
+}
+
+/// Reads every file record of a drive, on all cores.
+pub fn scan_volume(letter: u8) -> index.VolumeScan needs { winapi.Kernel, std.tasks.Tasks } fails { winapi.WinError } {
+    let h = open_volume(letter)?
+    defer { let _ = winapi.Kernel.close(h) }
+    let g = read_geometry(h, letter)?
+    let journal = query_journal(h)?
+    let start = start_with_slack(h, journal)?
+    let pieces = table_pieces(h, g)?
+    let read: Vec<Option<index.Parsed>> = std.tasks.par_map_dynamic(pieces, 1, { p => read_piece(g, p) })
+    let parts: Vec<index.Parsed> = []
+    for r in move read {
+        match move r {
+            .Some(p) => parts.push(move p)
+            .None => fail winapi.WinError { what: "part of the file table on ${device_path(letter)} couldn't be read", code: 0 }
+        }
+    }
+    index.VolumeScan { letter, serial: g.serial, journal: journal.id, next_usn: start, parts: move parts }
+}

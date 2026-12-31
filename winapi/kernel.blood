@@ -1,0 +1,164 @@
+/// Files, drives and processes.
+namespace winapi
+
+pub const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const GENERIC_READ: u32 = 0x8000_0000
+pub const GENERIC_WRITE: u32 = 0x4000_0000
+pub const SHARE_ALL: u32 = 7
+pub const SHARE_READ_DELETE: u32 = 5
+pub const CREATE_ALWAYS: u32 = 2
+pub const OPEN_EXISTING: u32 = 3
+pub const OPEN_ALWAYS: u32 = 4
+/// Needed to open a folder.
+pub const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+pub const DRIVE_FIXED: u32 = 3
+
+/// `BY_HANDLE_FILE_INFORMATION`.
+@repr(C) @derive(Copy)
+pub struct FileInfo {
+    attrs: u32 = 0
+    created_lo: u32 = 0
+    created_hi: u32 = 0
+    accessed_lo: u32 = 0
+    accessed_hi: u32 = 0
+    written_lo: u32 = 0
+    written_hi: u32 = 0
+    volume_serial: u32 = 0
+    size_hi: u32 = 0
+    size_lo: u32 = 0
+    links: u32 = 0
+    index_hi: u32 = 0
+    index_lo: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct ProcessInfo { process: u64 = 0, thread: u64 = 0, process_id: u32 = 0, thread_id: u32 = 0 }
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    fn last_error() -> u32 = "GetLastError"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut out: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(h: u64, @ptr data: [u8], n: u32, mut wrote: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn seek(h: u64, to: i64, now: u64, how: u32) -> i32 = "SetFilePointerEx"
+    fn file_size(h: u64, mut size: u64) -> i32 = "GetFileSizeEx"
+    fn file_info(h: u64, mut info: FileInfo) -> i32 = "GetFileInformationByHandle"
+    fn control(h: u64, code: u32, @ptr input: [u8], in_len: u32, @ptr mut out: [u8], out_len: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn create_directory(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn find_first(@ptr pattern: [u16], @ptr mut data: [u8]) -> u64 = "FindFirstFileW"
+    fn find_next(h: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn logical_drives() -> u32 = "GetLogicalDrives"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn volume_info(@ptr root: [u16], @ptr mut label: [u16], label_len: u32, mut serial: u32, max_part: u64, flags: u64, @ptr mut fs: [u16], fs_len: u32) -> i32 = "GetVolumeInformationW"
+    fn module_path(module: u64, @ptr mut out: [u16], len: u32) -> u32 = "GetModuleFileNameW"
+    fn file_time_now(mut t: u64) = "GetSystemTimeAsFileTime"
+    fn sleep(ms: u32) = "Sleep"
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn create_process(app: u64, @ptr mut command: [u16], process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, folder: u64, @ptr mut startup: [u8], mut info: ProcessInfo) -> i32 = "CreateProcessW"
+}
+
+/// A Windows call that failed, with its error number.
+pub struct WinError { what: str, code: u32 }
+
+/// Text as Windows wants it: UTF-16 with a zero at the end.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// The text in `units` up to its first zero.
+pub fn narrow(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+pub fn open_file(path: str, access: u32, share: u32, how: u32, flags: u32) -> u64 needs { Kernel } fails { WinError } {
+    let h = Kernel.create_file(wide(path), access, share, 0, how, flags, 0)
+    if h == INVALID_HANDLE { fail WinError { what: "open $path", code: Kernel.last_error() } }
+    h
+}
+
+/// Reads up to `out.len()` bytes at `at`. Returns how many there were.
+pub fn read_at(h: u64, at: u64, mut out: [u8]) -> u64 needs { Kernel } fails { WinError } {
+    if Kernel.seek(h, at.to_i64(), 0, 0) == 0 { fail WinError { what: "seek", code: Kernel.last_error() } }
+    let got: u32 = 0
+    let len = out.len().to_u32()
+    if Kernel.read_file(h, mut out, len, mut got, 0) == 0 { fail WinError { what: "read", code: Kernel.last_error() } }
+    got.to_u64()
+}
+
+pub fn write_all(h: u64, data: [u8]) needs { Kernel } fails { WinError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let left = data.len() - at
+        let n = if left > 0x400_0000 { 0x400_0000 } else { left }
+        let wrote: u32 = 0
+        if Kernel.write_file(h, data[at..at + n], n.to_u32(), mut wrote, 0) == 0 || wrote == 0 {
+            fail WinError { what: "write", code: Kernel.last_error() }
+        }
+        at += wrote.to_u64()
+    }
+}
+
+/// Writes a whole file, replacing what was there.
+pub fn write_file(path: str, data: [u8]) needs { Kernel } fails { WinError } {
+    let h = open_file(path, GENERIC_WRITE, 0, CREATE_ALWAYS, 0)?
+    defer { let _ = Kernel.close(h) }
+    write_all(h, data)?
+}
+
+/// Reads a whole small file while others may be writing to it or replacing it.
+pub fn read_file(path: str, limit: u64) -> Vec<u8> needs { Kernel } fails { WinError } {
+    let h = open_file(path, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, 0)?
+    defer { let _ = Kernel.close(h) }
+    let size: u64 = 0
+    if Kernel.file_size(h, mut size) == 0 { fail WinError { what: "size of $path", code: Kernel.last_error() } }
+    let out: Vec<u8> = Vec.filled(if size < limit { size } else { limit }, 0)
+    if out.len() == 0 { return out }
+    let got = read_at(h, 0, mut out)?
+    out.truncate(got)
+    out
+}
+
+/// Moves a finished file over the one people read, in one step.
+pub fn replace_file(from: str, to: str) needs { Kernel } fails { WinError } {
+    if Kernel.move_file(wide(from), wide(to), 9) == 0 { fail WinError { what: "replace $to", code: Kernel.last_error() } }
+}
+
+/// The drives with a letter that `keep` accepts, by drive type.
+pub fn drive_letters(keep: u32 -> bool) -> Vec<u8> needs { Kernel } {
+    let mask = Kernel.logical_drives()
+    let out: Vec<u8> = []
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 { continue }
+        let letter = 65 + i.to_u8()
+        if keep(Kernel.drive_type(wide(drive_root(letter)))) { out.push(letter) }
+    }
+    out
+}
+
+/// `C:\` for `C`.
+pub fn drive_root(letter: u8) -> str {
+    let b: Vec<u8> = [letter, ':', '\\']
+    std.text.from_utf8_lossy(b)
+}
+
+pub struct VolumeName { label: str, file_system: str, serial: u32 }
+
+pub fn volume_name(letter: u8) -> Option<VolumeName> needs { Kernel } {
+    let label: Vec<u16> = Vec.filled(261, 0)
+    let fs: Vec<u16> = Vec.filled(32, 0)
+    let serial: u32 = 0
+    if Kernel.volume_info(wide(drive_root(letter)), mut label, 261, mut serial, 0, 0, mut fs, 32) == 0 { return .None }
+    .Some(VolumeName { label: narrow(label), file_system: narrow(fs), serial })
+}
+
+/// The full path of the running program.
+pub fn own_path() -> str needs { Kernel } {
+    let out: Vec<u16> = Vec.filled(1024, 0)
+    let _ = Kernel.module_path(0, mut out, 1024)
+    narrow(out)
+}

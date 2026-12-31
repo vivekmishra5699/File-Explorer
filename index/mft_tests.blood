@@ -171,6 +171,20 @@ test "named streams don't change a file's size" {
     assert p.files[0].size == 777
 }
 
+test "a live record reads the same before and after its sectors are repaired" {
+    let m = RecordMaker.new(1, 1, 0)
+    m.info(0, 9)
+    m.name(40, 1, "x".repeat(200), 1)
+    let raw = m.finish()
+    let fixed = raw.clone()
+    assert apply_fixups(mut fixed)
+    let a = Parsed.new()
+    let b = Parsed.new()
+    parse_live_record(mut raw, 90, mut a)
+    parse_live_record(mut fixed, 90, mut b)
+    assert a.text == b.text && a.names.len() == 1 && b.names.len() == 1
+}
+
 test "names beyond ASCII keep every character, even broken ones" {
     let m = RecordMaker.new(1, 1, 0)
     m.name(40, 1, "\u{e9}\u{4e2d}\u{1F600}.txt", 1)
@@ -204,7 +218,7 @@ test "the records that describe a fragmented $MFT are found" {
     m.stored(0x80, 0, 1 << 30, [0x11, 0x08, 0x10, 0x00])
     let rec = m.finish()
     assert apply_fixups(mut rec)
-    assert listed_data_records(resident_attribute_list(rec)) == [7, 14]
+    assert listed_records(resident_attribute_list(rec), KIND_DATA) == [7, 14]
     let .Some(data) = stored_data(rec) else { assert false; return }
     assert data.len == 1 << 30 && data.first_cluster == 0 && data.extents.len() == 1
     assert stored_attribute_list(rec) is .None

@@ -62,16 +62,17 @@ pub fn Parsed.new() -> Parsed { Parsed { text: [], names: [], files: [], sizes: 
 pub struct Extent { start: u64, count: u64, sparse: bool }
 
 /// Puts back the two bytes that NTFS replaces at the end of every 512-byte sector. Returns false
-/// when they don't match the record's check value, which means the record was only half written.
+/// and changes nothing when they don't match the record's check value, which means the record was
+/// only half written.
 pub fn apply_fixups(mut rec: [u8]) -> bool {
     if rec.len() < 48 { return false }
     let at = std.bytes.load_u16_le(rec, 4).to_u64()
     let count = std.bytes.load_u16_le(rec, 6).to_u64()
     if count == 0 || (count - 1) * 512 != rec.len() || at + count * 2 > rec.len() { return false }
     let check = std.bytes.load_u16_le(rec, at)
+    for i in 1..count { if std.bytes.load_u16_le(rec, i * 512 - 2) != check { return false } }
     for i in 1..count {
         let tail = i * 512 - 2
-        if std.bytes.load_u16_le(rec, tail) != check { return false }
         rec[tail] = rec[at + i * 2]
         rec[tail + 1] = rec[at + i * 2 + 1]
     }
@@ -91,6 +92,14 @@ pub fn parse_record(mut rec: [u8], number: u32, mut out: Parsed) {
         out.damaged += 1
         return
     }
+    read_attributes(rec, number, mut out)
+}
+
+/// Reads one record that NTFS handed over itself, rather than one read off the disk. Those can come
+/// with the sector ends already put back.
+pub fn parse_live_record(mut rec: [u8], number: u32, mut out: Parsed) {
+    if !is_file_record(rec) || (std.bytes.load_u16_le(rec, 22) & RECORD_IN_USE) == 0 { return }
+    let _ = apply_fixups(mut rec)
     read_attributes(rec, number, mut out)
 }
 
@@ -197,7 +206,8 @@ pub struct Stored {
 }
 
 const KIND_ATTRIBUTE_LIST: u32 = 0x20
-const KIND_DATA: u32 = 0x80
+pub const KIND_NAME: u32 = 0x30
+pub const KIND_DATA: u32 = 0x80
 
 /// Finds the unnamed attribute `kind`, as its position in `rec`. `rec` must have its fix-ups applied.
 priv fn find_attribute(rec: [u8], kind: u32) -> Option<u64> {
@@ -245,14 +255,14 @@ pub fn resident_attribute_list(rec: [u8]) -> Vec<u8> {
     rec[from..to].to_vec()
 }
 
-/// The extension records an attribute list names for the unnamed data, without repeats.
-pub fn listed_data_records(list: [u8]) -> Vec<u32> {
+/// The records an attribute list names for one kind of unnamed attribute, without repeats.
+pub fn listed_records(list: [u8], kind: u32) -> Vec<u32> {
     let out: Vec<u32> = []
     let at: u64 = 0
     while at + 26 <= list.len() {
         let len = std.bytes.load_u16_le(list, at + 4).to_u64()
         if len < 26 || at + len > list.len() { break }
-        if std.bytes.load_u32_le(list, at) == KIND_DATA && list[at + 6] == 0 {
+        if std.bytes.load_u32_le(list, at) == kind && list[at + 6] == 0 {
             let record = (std.bytes.load_u64_le(list, at + 16) & REFERENCE_MASK).to_u32()
             if !out.contains(record) { out.push(record) }
         }

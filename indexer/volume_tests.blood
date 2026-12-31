@@ -1,0 +1,57 @@
+namespace indexer
+
+/// Adds one `USN_RECORD_V2` to a journal page.
+priv fn add_event(mut page: JournalPage, record: u64, parent: u64, reason: u32) {
+    let e: Vec<u8> = Vec.filled(72, 0)
+    std.bytes.store_u32_le_slice(mut e, 0, 72)
+    std.bytes.store_u16_le_slice(mut e, 4, 2)
+    std.bytes.store_u64_le_slice(mut e, 8, record | (3 << 48))
+    std.bytes.store_u64_le_slice(mut e, 16, parent | (1 << 48))
+    std.bytes.store_u32_le_slice(mut e, 40, reason)
+    page.data.push_bytes(e)
+}
+
+priv fn empty_page() -> JournalPage { JournalPage { next: 0, data: Vec.filled(8, 0) } }
+
+priv fn changed(page: JournalPage, skip: Option<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    changed_records(page, skip, mut out, mut seen)
+    out
+}
+
+test "each changed file is reported once" {
+    let page = empty_page()
+    add_event(mut page, 100, 50, 0x100)
+    add_event(mut page, 100, 50, 0x8000_0102)
+    add_event(mut page, 101, 50, 0x200)
+    add_event(mut page, 102, 50, 0x2000)
+    add_event(mut page, 103, 50, 0x10000)
+    assert changed(page, .None) == [100, 101, 102, 103]
+}
+
+test "writes are reported when the file is closed" {
+    let page = empty_page()
+    add_event(mut page, 100, 50, 0x2)
+    assert changed(page, .None).len() == 0
+    add_event(mut page, 100, 50, 0x8000_0002)
+    assert changed(page, .None) == [100]
+}
+
+test "the index's own folder and NTFS's files are ignored" {
+    let page = empty_page()
+    add_event(mut page, 100, 60, 0x8000_0002)
+    add_event(mut page, 9, 11, 0x100)
+    add_event(mut page, 105, 61, 0x100)
+    assert changed(page, .Some(60)) == [105]
+}
+
+test "a cut-off page stops cleanly" {
+    let page = empty_page()
+    add_event(mut page, 100, 50, 0x100)
+    add_event(mut page, 101, 50, 0x100)
+    page.data.truncate(page.data.len() - 10)
+    assert changed(page, .None) == [100]
+    let blank = JournalPage { next: 0, data: [] }
+    assert changed(blank, .None).len() == 0
+}

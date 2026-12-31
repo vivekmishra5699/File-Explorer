@@ -1,0 +1,261 @@
+/// `fx-indexer --follow FOLDER` keeps the index in FOLDER up to date for as long as it runs.
+/// `fx-indexer --scan FOLDER` reads every drive once, writes a new snapshot and exits. The follower
+/// starts that as a second process, so the memory a scan needs is given back when it ends.
+namespace indexer
+
+/// How often the change journals are looked at.
+const POLL_MS: u32 = 300
+/// How often to look for drives that came or went.
+const DRIVE_CHECK_MS: u32 = 15_000
+const RETRY_MS: u32 = 30_000
+/// A log this long is folded into a new snapshot.
+const LOG_LIMIT: u64 = 24 * 1024 * 1024
+const BATCH: u64 = 4000
+const DIARY_LIMIT: u64 = 256 * 1024
+
+pub fn main() needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { winapi.Kernel, std.tasks.PoolTasks } {
+        if args.len() != 2 { return }
+        let _ = winapi.Kernel.create_directory(winapi.wide(args[1]), 0)
+        if args[0] == "--scan" {
+            try { scan_all(args[1])? } catch {
+                winapi.WinError { what, code } => note(args[1], "scan failed: $what (error $code)")
+            }
+        }
+        if args[0] == "--follow" { follow_forever(args[1]) }
+    }
+}
+
+/// Adds a line to the indexer's small diary, `indexer.txt`.
+priv fn note(folder: str, line: str) needs { winapi.Kernel } {
+    let path = "$folder\\indexer.txt"
+    try {
+        let h = winapi.open_file(path, winapi.GENERIC_READ | winapi.GENERIC_WRITE, winapi.SHARE_READ_DELETE, winapi.OPEN_ALWAYS, 0)?
+        defer { let _ = winapi.Kernel.close(h) }
+        let size: u64 = 0
+        let _ = winapi.Kernel.file_size(h, mut size)
+        if size < DIARY_LIMIT {
+            let _ = winapi.Kernel.seek(h, 0, 0, 2)
+            winapi.write_all(h, std.bytes.of_str("$line\r\n"))?
+        }
+    } catch {
+        winapi.WinError { .. } => {}
+    }
+}
+
+priv fn now() -> u64 needs { winapi.Kernel } {
+    let t: u64 = 0
+    winapi.Kernel.file_time_now(mut t)
+    t
+}
+
+priv fn ntfs_drives() -> Vec<u8> needs { winapi.Kernel } {
+    let out: Vec<u8> = []
+    for letter in winapi.drive_letters({ kind => kind == winapi.DRIVE_FIXED }) {
+        if winapi.volume_name(letter) is .Some(v) { if v.file_system == "NTFS" { out.push(letter) } }
+    }
+    out
+}
+
+// ---- scanning ----
+
+priv fn scan_all(folder: str) needs { winapi.Kernel, std.tasks.Tasks } fails { winapi.WinError } {
+    let begun = std.perf.now_ns()
+    let scans: Vec<index.VolumeScan> = []
+    for letter in ntfs_drives() {
+        match move try scan_volume(letter) {
+            .Ok(v) => scans.push(move v)
+            .Err(e) => note(folder, "${winapi.drive_root(letter)} skipped: ${e.what} (error ${e.code})")
+        }
+    }
+    if scans.len() == 0 { fail winapi.WinError { what: "no NTFS drive could be read", code: 0 } }
+    let read = std.perf.now_ns()
+    let damaged: u64 = 0
+    for v in scans { for p in v.parts { damaged += p.damaged } }
+    let generation = now()
+    let chunks = index.build_snapshot(scans, generation, generation)
+    let built = std.perf.now_ns()
+
+    let bytes: u64 = 0
+    let path = index.snapshot_file(folder, generation)
+    let h = winapi.open_file(path, winapi.GENERIC_WRITE, 0, winapi.CREATE_ALWAYS, 0)?
+    {
+        defer { let _ = winapi.Kernel.close(h) }
+        for c in chunks {
+            winapi.write_all(h, c)?
+            bytes += c.len()
+        }
+    }
+    winapi.write_file(index.log_file(folder, generation), index.log_header(generation))?
+    winapi.write_file("$folder\\current.new", std.bytes.of_str("$generation"))?
+    winapi.replace_file("$folder\\current.new", index.current_file(folder))?
+    remove_old(folder, generation)
+    let count = std.bytes.load_u32_le(chunks[0], 12)
+    let written = std.perf.now_ns()
+    note(folder, "scan: $count names, ${bytes / 1024 / 1024} MB; read ${(read - begun) / 1_000_000} ms, build ${(built - read) / 1_000_000} ms, write ${(written - built) / 1_000_000} ms; $damaged records skipped")
+}
+
+/// Deletes the files of older snapshots. One that is still open stays until next time.
+priv fn remove_old(folder: str, keep: u64) needs { winapi.Kernel } {
+    let data: Vec<u8> = Vec.filled(592, 0)
+    let h = winapi.Kernel.find_first(winapi.wide("$folder\\names-*"), mut data)
+    if h == winapi.INVALID_HANDLE { return }
+    defer { let _ = winapi.Kernel.find_close(h) }
+    loop {
+        let units: Vec<u16> = []
+        for i in 0..260u64 { units.push(std.bytes.load_u16_le(data, 44 + i * 2)) }
+        let name = winapi.narrow(units)
+        if !name.starts_with("names-$keep.") { let _ = winapi.Kernel.delete_file(winapi.wide("$folder\\$name")) }
+        if winapi.Kernel.find_next(h, mut data) == 0 { return }
+    }
+}
+
+/// Runs a scan in its own process and waits for it.
+priv fn run_scan(folder: str) needs { winapi.Kernel } {
+    let exe = winapi.own_path()
+    let command = winapi.wide("\"$exe\" --scan \"$folder\"")
+    let startup: Vec<u8> = Vec.filled(104, 0)
+    startup[0] = 104
+    let info = winapi.ProcessInfo {}
+    if winapi.Kernel.create_process(0, mut command, 0, 0, 0, 0x0800_0000, 0, 0, mut startup, mut info) == 0 {
+        note(folder, "couldn't start a scan (error ${winapi.Kernel.last_error()})")
+        return
+    }
+    let _ = winapi.Kernel.wait(info.process, 0xFFFF_FFFF)
+    let _ = winapi.Kernel.close(info.thread)
+    let _ = winapi.Kernel.close(info.process)
+}
+
+// ---- following ----
+
+/// A drive being followed.
+@derive(Copy)
+priv struct Followed { volume: u32, handle: u64, geometry: Geometry, journal: u64, next: u64 }
+
+/// The snapshot in use and how far its log goes.
+priv struct Position { generation: u64, volumes: Vec<index.VolumeInfo>, log_len: u64 }
+
+priv fn follow_forever(folder: str) needs { winapi.Kernel } {
+    // Held for as long as the process lives, so a second copy stops here.
+    let lock = match try winapi.open_file("$folder\\indexer.lock", winapi.GENERIC_WRITE, 0, winapi.OPEN_ALWAYS, 0) {
+        .Ok(h) => h
+        .Err(_) => return
+    }
+    defer { let _ = winapi.Kernel.close(lock) }
+    let failures: u32 = 0
+    loop {
+        if read_position(folder) is .Some(p) {
+            let why = follow(folder, p)
+            note(folder, "rescan: $why")
+        }
+        run_scan(folder)
+        if read_position(folder) is .None {
+            failures += 1
+            winapi.Kernel.sleep(RETRY_MS)
+            if failures > 20 { return }
+        } else {
+            failures = 0
+        }
+    }
+}
+
+/// Where the log of the current snapshot ends. Nothing when there is no usable snapshot, or the log
+/// ends in the middle of a change.
+priv fn read_position(folder: str) -> Option<Position> needs { winapi.Kernel } {
+    let current = match try winapi.read_file(index.current_file(folder), 64) { .Ok(d) => d.clone(), .Err(_) => return .None }
+    let .Some(generation) = index.read_current(current) else { return .None }
+    let head = match try winapi.read_file(index.snapshot_file(folder, generation), index.HEADER_SIZE) { .Ok(d) => d.clone(), .Err(_) => return .None }
+    let h = match try index.Header.read(head) { .Ok(h) => h.clone(), .Err(_) => return .None }
+    let log = match try winapi.read_file(index.log_file(folder, generation), LOG_LIMIT * 2) { .Ok(d) => d.clone(), .Err(_) => return .None }
+    if h.generation != generation || index.log_generation(log) != .Some(generation) { return .None }
+    let volumes = h.volumes.clone()
+    let at = index.LOG_HEADER
+    while at < log.len() {
+        let .Some(f) = index.decode_batch(log, at) else { return .None }
+        if f.batch.volume < volumes.len() { volumes[f.batch.volume.to_u64()].next_usn = f.batch.next_usn }
+        at = f.next
+    }
+    .Some(Position { generation, volumes: move volumes, log_len: at })
+}
+
+/// Follows the change journals until a new snapshot is needed, and says why it is.
+priv fn follow(folder: str, p: Position) -> str needs { winapi.Kernel } {
+    let letters: Vec<u8> = [v.letter for v in p.volumes]
+    let drives: Vec<Followed> = []
+    let trouble = ""
+    for i in 0..p.volumes.len() {
+        match try start_following(i.to_u32(), p.volumes[i]) {
+            .Ok(f) => drives.push(f)
+            .Err(e) => trouble = "${winapi.drive_root(p.volumes[i].letter)} ${e.what} (error ${e.code})"
+        }
+    }
+    defer { for i in 0..drives.len() { let _ = winapi.Kernel.close(drives[i].handle) } }
+    if !trouble.is_empty() { return trouble.clone() }
+    let log = match try winapi.open_file(index.log_file(folder, p.generation), winapi.GENERIC_WRITE, winapi.SHARE_READ_DELETE, winapi.OPEN_EXISTING, 0) {
+        .Ok(h) => h
+        .Err(e) => return "the log can't be opened (error ${e.code})"
+    }
+    defer { let _ = winapi.Kernel.close(log) }
+    let _ = winapi.Kernel.seek(log, 0, 0, 2)
+    let log_len = p.log_len
+    let own_folder = folder_record(folder)
+    let since_check: u32 = 0
+    loop {
+        for i in 0..drives.len() {
+            let skip: Option<u32> = if own_folder is .Some(f) { if f.0 == drives[i].geometry.letter { .Some(f.1) } else { .None } } else { .None }
+            match try catch_up(log, mut drives[i], skip) {
+                .Ok(n) => log_len += n
+                .Err(e) => return "${winapi.drive_root(drives[i].geometry.letter)} ${e.what} (error ${e.code})"
+            }
+        }
+        if log_len > LOG_LIMIT { return "the log is full" }
+        winapi.Kernel.sleep(POLL_MS)
+        since_check += POLL_MS
+        if since_check >= DRIVE_CHECK_MS {
+            since_check = 0
+            if ntfs_drives() != letters { return "the drives changed" }
+        }
+    }
+}
+
+priv fn start_following(volume: u32, v: index.VolumeInfo) -> Followed needs { winapi.Kernel } fails { winapi.WinError } {
+    let h = open_volume(v.letter)?
+    errdefer { let _ = winapi.Kernel.close(h) }
+    let g = read_geometry(h, v.letter)?
+    let j = query_journal(h)?
+    if g.serial != v.serial { fail winapi.WinError { what: "is a different drive now", code: 0 } }
+    if j.id != v.journal || v.next_usn < j.first || v.next_usn > j.next { fail winapi.WinError { what: "changed too much while the indexer was off", code: 0 } }
+    Followed { volume, handle: h, geometry: g, journal: j.id, next: v.next_usn }
+}
+
+/// Which drive and record the index's own folder is.
+priv fn folder_record(folder: str) -> Option<(u8, u32)> needs { winapi.Kernel } {
+    let h = match try winapi.open_file(folder, 0, winapi.SHARE_ALL, winapi.OPEN_EXISTING, winapi.FLAG_BACKUP_SEMANTICS) { .Ok(h) => h, .Err(_) => return .None }
+    defer { let _ = winapi.Kernel.close(h) }
+    let info = winapi.FileInfo {}
+    if winapi.Kernel.file_info(h, mut info) == 0 || folder.len() < 2 { return .None }
+    let letter = folder.byte(0)
+    .Some((if letter >= 'a' { letter - 32 } else { letter }, info.index_lo))
+}
+
+/// Writes everything that changed on one drive since last time to the log. Returns the bytes added.
+priv fn catch_up(log: u64, mut d: Followed, skip: Option<u32>) -> u64 needs { winapi.Kernel } fails { winapi.WinError } {
+    let changed: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let next = d.next
+    loop {
+        let page = read_journal(d.handle, d.journal, next, 64 * 1024)?
+        if page.next == next || page.data.len() <= 8 { next = page.next; break }
+        changed_records(page, skip, mut changed, mut seen)
+        next = page.next
+        if changed.len() >= BATCH { break }
+    }
+    d.next = next
+    if changed.len() == 0 { return 0 }
+    let batch = index.Batch { volume: d.volume, next_usn: next, changes: [] }
+    for r in changed { batch.changes.push(read_change(d.handle, d.geometry, r)) }
+    let frame = index.encode_batch(batch)
+    winapi.write_all(log, frame)?
+    frame.len()
+}

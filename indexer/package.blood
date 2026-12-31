@@ -1,0 +1,17 @@
+/// `fx-indexer.exe`: reads the file tables of NTFS drives into the index, then keeps it up to date.
+/// It needs administrator rights, takes no commands from other programs and has no window.
+Package {
+    name: "indexer"
+    entry: "indexer.main"
+    version: "0.1.0"
+    caps: [.Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "index", caps: [.Scheduler] }
+        Dep { name: "winapi", caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+    windows: Windows {
+        product: "Fast Explorer"
+        description: "Fast Explorer indexer"
+    }
+}
