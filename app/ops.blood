@@ -1,0 +1,260 @@
+/// Copying, moving, renaming and deleting through Windows' own file engine, which shows progress,
+/// asks about conflicts and uses the Recycle Bin. Every finished operation says how to undo it.
+namespace app
+
+pub struct Pair { from: Vec<u8>, to: Vec<u8> }
+
+pub enum Op {
+    Copy { items: Vec<Vec<u8>>, to: Vec<u8> }
+    Move { items: Vec<Vec<u8>>, to: Vec<u8> }
+    Recycle { items: Vec<Vec<u8>> }
+    /// Deletes for good, after Windows asks.
+    Erase { items: Vec<Vec<u8>> }
+    Rename { path: Vec<u8>, name: Vec<u8> }
+    /// Makes a folder.
+    Make { place: Vec<u8>, name: Vec<u8> }
+    /// Gives each file its own new place. Undoes moves and renames.
+    MoveEach { pairs: Vec<Pair> }
+    /// Takes files out of the Recycle Bin.
+    Restore { pairs: Vec<Pair> }
+}
+
+/// What came of an operation.
+pub struct Outcome {
+    /// Files that now exist because of it.
+    made: Vec<Vec<u8>> = []
+    undo: Option<Op> = .None
+    trouble: str = ""
+}
+
+/// What Windows reported about each file while it worked.
+priv struct Trace { from: Vec<Vec<u8>> = [], to: Vec<Vec<u8>> = [] }
+
+const ALLOW_UNDO: u32 = 0x40
+const NO_MKDIR_QUESTION: u32 = 0x200
+const RENAME_ON_COLLISION: u32 = 0x8
+const WARN_BEFORE_ERASING: u32 = 0x4000
+const ASK_FOR_ADMIN: u32 = 0x4_0000
+const RECYCLE: u32 = 0x8_0000
+const FOR_UNDO: u32 = 0x2000_0000
+
+pub fn perform(hwnd: u64, op: Op) -> Outcome needs { std.Unsafe, Sys, Com, winapi.Kernel } {
+    if op is .Restore(pairs) { return restore(pairs) }
+    let out = Outcome {}
+    let engine: u64 = 0
+    // CLSCTX_ALL
+    if Sys.com_create(CLSID_FILE_OPERATION, 0, 23, IID_FILE_OPERATION, mut engine) != 0 || engine == 0 {
+        out.trouble = "Windows couldn't start the file operation."
+        return out
+    }
+    defer { let_go(engine) }
+    let flags = ALLOW_UNDO | NO_MKDIR_QUESTION | ASK_FOR_ADMIN | FOR_UNDO
+    match op {
+        .Recycle(_) => flags = flags | RECYCLE | WARN_BEFORE_ERASING
+        .Erase(_) => flags = NO_MKDIR_QUESTION | ASK_FOR_ADMIN
+        .Make { .. } => flags = flags | RENAME_ON_COLLISION
+        .Copy { items, to } => if from_folder(items, to) { flags = flags | RENAME_ON_COLLISION }
+        _ => {}
+    }
+    let _ = Com.set_flags(slot(engine, 5), engine, flags)
+    let _ = Com.set_owner(slot(engine, 9), engine, hwnd)
+    let trace = std.hot.box_new<Trace>(Trace {})
+    let sink = make_sink(trace)
+    let cookie: u32 = 0
+    let _ = Com.advise(slot(engine, 3), engine, sink, mut cookie)
+    out.trouble = add_work(engine, op)
+    if out.trouble.is_empty() { let _ = Com.perform(slot(engine, 21), engine) }
+    let _ = Com.unadvise(slot(engine, 4), engine, cookie)
+    let seen = std.hot.box_take<Trace>(trace)
+    std.hot.box_put<Trace>(trace, Trace {})
+    let _ = std.hot.try_box_drop<Trace>(trace)
+    free_sink(sink)
+    conclude(mut out, op, seen)
+    out
+}
+
+/// Whether any of the items is already in `to`, so copying makes duplicates.
+priv fn from_folder(items: Vec<Vec<u8>>, to: Vec<u8>) -> bool {
+    for i in items { if model.parent(i) is .Some(up) { if model.same_path(up, to) { return true } } }
+    false
+}
+
+/// Tells the engine what to do. Returns what went wrong, or an empty text.
+priv fn add_work(engine: u64, op: Op) -> str needs { std.Unsafe, Sys, Com } {
+    match op {
+        .Copy { items, to } => transfer(engine, 17, items, to)
+        .Move { items, to } => transfer(engine, 15, items, to)
+        .Recycle(items) | .Erase(items) => {
+            let set = shell_items(items)
+            if set == 0 { return "The files aren't there any more." }
+            defer { let_go(set) }
+            if Com.delete_items(slot(engine, 19), engine, set) != 0 { "The files can't be deleted." } else { "" }
+        }
+        .Rename { path, name } => {
+            let item = shell_item(path)
+            if item == 0 { return "${model.text_of(model.leaf(path))} isn't there any more." }
+            defer { let_go(item) }
+            if Com.rename_item(slot(engine, 12), engine, item, wide_name(name), 0) != 0 { "It can't be renamed." } else { "" }
+        }
+        .Make { place, name } => {
+            let folder = shell_item(place)
+            if folder == 0 { return "The folder isn't there any more." }
+            defer { let_go(folder) }
+            if Com.new_item(slot(engine, 20), engine, folder, model.ATTR_FOLDER, wide_name(name), 0, 0) != 0 { "A folder can't be made here." } else { "" }
+        }
+        .MoveEach(pairs) => {
+            for p in pairs {
+                let item = shell_item(p.from)
+                let folder = shell_item(model.parent(p.to) ?? [])
+                if item != 0 && folder != 0 {
+                    let _ = Com.move_item(slot(engine, 14), engine, item, folder, wide_name(model.leaf(p.to)), 0)
+                }
+                let_go(item)
+                let_go(folder)
+            }
+            ""
+        }
+        .Restore(_) => ""
+    }
+}
+
+priv fn transfer(engine: u64, how: u64, items: Vec<Vec<u8>>, to: Vec<u8>) -> str needs { std.Unsafe, Sys, Com } {
+    let folder = shell_item(to)
+    if folder == 0 { return "${model.title(to)} isn't there any more." }
+    defer { let_go(folder) }
+    let set = shell_items(items)
+    if set == 0 { return "The files aren't there any more." }
+    defer { let_go(set) }
+    if Com.transfer_items(slot(engine, how), engine, set, folder) != 0 { "The files can't be put in ${model.title(to)}." } else { "" }
+}
+
+/// Works out what now exists and how to undo it. Windows also reports the files inside folders;
+/// only the items that were asked for count.
+priv fn conclude(mut out: Outcome, op: Op, seen: Trace) {
+    let asked: Set<Vec<u8>> = Set.new()
+    match op {
+        .Copy { items, .. } | .Move { items, .. } => for i in items { let _ = asked.insert(index.fold_ascii(i)) }
+        .Recycle(items) => for i in items { let _ = asked.insert(index.fold_ascii(i)) }
+        _ => {}
+    }
+    let pairs: Vec<Pair> = []
+    for i in 0..seen.from.len() {
+        if seen.to[i].len() == 0 { continue }
+        if asked.len() > 0 && !asked.contains(index.fold_ascii(seen.from[i])) { continue }
+        if !(op is .Recycle(_)) { out.made.push(seen.to[i].clone()) }
+        pairs.push(Pair { from: seen.to[i].clone(), to: seen.from[i].clone() })
+    }
+    if pairs.len() == 0 { return }
+    out.undo = match op {
+        .Copy { .. } | .Make { .. } => .Some(.Recycle(out.made.clone()))
+        .Move { .. } | .Rename { .. } => .Some(.MoveEach(move pairs))
+        .Recycle(_) => .Some(.Restore(move pairs))
+        _ => .None
+    }
+}
+
+/// Moves files from the Recycle Bin back to where they were. The bin keeps a file `$R...` with the
+/// contents and a small `$I...` with the old place.
+priv fn restore(pairs: Vec<Pair>) -> Outcome needs { winapi.Kernel, Sys } {
+    let out = Outcome {}
+    for p in pairs {
+        if winapi.Kernel.move_file(wide_path(p.from), wide_path(p.to), 0) == 0 {
+            out.trouble = "${model.text_of(p.to)} couldn't be restored.\n\n${error_text(winapi.Kernel.last_error())}"
+            continue
+        }
+        out.made.push(p.to.clone())
+        let name = model.leaf(p.from).to_vec()
+        if name.len() > 2 && name[0] == '$' && name[1] == 'R' {
+            name[1] = 'I'
+            let _ = winapi.Kernel.delete_file(wide_path(model.join(model.parent(p.from) ?? [], name)))
+        }
+    }
+    out
+}
+
+// ---- the object Windows reports to ----
+
+/// An `IFileOperationProgressSink`: its function table, then the handle of the trace.
+priv fn make_sink(trace: u64) -> u64 needs { std.Unsafe, Sys, Com } {
+    let table = Sys.heap_alloc(Sys.heap(), 8, 19 * 8)
+    let t = std.ffi.MutPtr.from_raw<u64>(table)
+    for i in 0..19u64 { t.write_at(i, Com.sink_ignore_at().raw()) }
+    t.write_at(0, Com.sink_query_at().raw())
+    t.write_at(1, Com.sink_count_at().raw())
+    t.write_at(2, Com.sink_count_at().raw())
+    t.write_at(6, Com.sink_renamed_at().raw())
+    t.write_at(8, Com.sink_moved_at().raw())
+    t.write_at(10, Com.sink_copied_at().raw())
+    t.write_at(12, Com.sink_deleted_at().raw())
+    t.write_at(14, Com.sink_made_at().raw())
+    let object = Sys.heap_alloc(Sys.heap(), 8, 16)
+    let o = std.ffi.MutPtr.from_raw<u64>(object)
+    o.write_at(0, table)
+    o.write_at(1, trace)
+    object
+}
+
+priv fn free_sink(sink: u64) needs { std.Unsafe, Sys } {
+    let table = std.ffi.Ptr.from_raw<u64>(sink).read()
+    unpin(sink)
+    unpin(table)
+}
+
+@c_fn("fx_sink_query")
+pub fn sink_query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let a = std.ffi.Ptr.from_raw<Guid>(iid).read().a
+        let known = a == 0 || a == 0x04B0_F1A7
+        std.ffi.MutPtr.from_raw<u64>(out).write(if known { this } else { 0 })
+        // E_NOINTERFACE
+        if known { 0 } else { -2147467262 }
+    }
+}
+
+/// The sink lives as long as the operation, whatever the count.
+@c_fn("fx_sink_count")
+pub fn sink_count(this: u64) -> u32 { if this == 0 { 0 } else { 1 } }
+
+@c_fn("fx_sink_ignore")
+pub fn sink_ignore(this: u64) -> i32 { if this == 0 { 1 } else { 0 } }
+
+/// Notes one finished file down in the trace behind `this`.
+priv fn trace_one(this: u64, result: i32, from: Vec<u8>, now: u64) needs { std.Unsafe, Sys, Com } {
+    if result < 0 { return }
+    let to = item_file(now)
+    let trace = std.ffi.Ptr.from_raw<u64>(this).read_at(1)
+    let _ = std.hot.try_with_box_mut<Trace, ()>(trace) { mut t =>
+        t.from.push(from.clone())
+        t.to.push(to.clone())
+    }
+}
+
+@c_fn("fx_sink_renamed")
+pub fn sink_renamed(this: u64, flags: u32, item: u64, name: u64, result: i32, now: u64) -> i32 {
+    provide { std.Unsafe, Sys, Com } { trace_one(this, result, item_file(item), now) }
+    0
+}
+
+@c_fn("fx_sink_moved")
+pub fn sink_moved(this: u64, flags: u32, item: u64, to: u64, name: u64, result: i32, now: u64) -> i32 {
+    provide { std.Unsafe, Sys, Com } { trace_one(this, result, item_file(item), now) }
+    0
+}
+
+@c_fn("fx_sink_copied")
+pub fn sink_copied(this: u64, flags: u32, item: u64, to: u64, name: u64, result: i32, now: u64) -> i32 {
+    provide { std.Unsafe, Sys, Com } { trace_one(this, result, item_file(item), now) }
+    0
+}
+
+@c_fn("fx_sink_deleted")
+pub fn sink_deleted(this: u64, flags: u32, item: u64, result: i32, now: u64) -> i32 {
+    provide { std.Unsafe, Sys, Com } { trace_one(this, result, item_file(item), now) }
+    0
+}
+
+@c_fn("fx_sink_made")
+pub fn sink_made(this: u64, flags: u32, place: u64, name: u64, template: u64, attrs: u32, result: i32, now: u64) -> i32 {
+    provide { std.Unsafe, Sys, Com } { trace_one(this, result, [], now) }
+    0
+}

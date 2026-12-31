@@ -18,14 +18,19 @@ Package {
             "SetWindowLongPtrW", "GetWindowLongPtrW", "SetFocus", "GetFocus", "SetCapture", "ReleaseCapture",
             "GetKeyState", "IsIconic", "GetDpiForWindow", "SetProcessDpiAwarenessContext", "SystemParametersInfoForDpi",
             "SetWindowTextW", "GetWindowTextW", "GetWindowTextLengthW", "MessageBoxW", "MessageBeep",
-            "CreateFontIndirectW", "DeleteObject", "SetWindowTheme", "CreateActCtxW", "ActivateActCtx", "LoadLibraryW",
+            "CreatePopupMenu", "DestroyMenu", "InsertMenuW",
+            "TrackPopupMenuEx", "OpenClipboard", "CloseClipboard", "EmptyClipboard", "SetClipboardData",
+            "GetClipboardData", "IsClipboardFormatAvailable", "RegisterClipboardFormatW", "GetClipboardSequenceNumber",
+            "GlobalAlloc", "GlobalLock", "GlobalUnlock", "DragQueryFileW", "CreateFontIndirectW", "DeleteObject", "SetWindowTheme", "CreateActCtxW", "ActivateActCtx", "LoadLibraryW",
             "GetModuleHandleW", "SHAutoComplete", "FindNextChangeNotification", "FindCloseChangeNotification",
             "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory", "lstrlenW", "FindFirstFileExW",
             "FindFirstChangeNotificationW", "GetFileAttributesW", "GetDiskFreeSpaceExW", "ExpandEnvironmentStringsW",
             "FileTimeToSystemTime", "SystemTimeToTzSpecificLocalTime", "GetDateFormatEx", "GetTimeFormatEx",
             "GetNumberFormatEx", "StrFormatKBSizeW", "StrFormatByteSizeW", "FormatMessageW", "RegGetValueW",
             "CoInitializeEx", "CoUninitialize", "OleInitialize", "CoTaskMemFree", "CoCreateInstance", "SHGetFileInfoW",
-            "SHGetKnownFolderPath", "SHGetIconOverlayIndexW", "SHParseDisplayName", "ShellExecuteExW", "fx_window", "@indirect",
+            "SHGetKnownFolderPath", "SHCreateItemFromParsingName", "SHCreateShellItemArrayFromIDLists", "SHBindToObject",
+            "fx_sink_query", "fx_sink_count", "fx_sink_ignore", "fx_sink_renamed", "fx_sink_moved", "fx_sink_copied",
+            "fx_sink_deleted", "fx_sink_made", "SHGetIconOverlayIndexW", "SHParseDisplayName", "ShellExecuteExW", "fx_window", "@indirect",
         ]
         windows: Link {
             libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32"]

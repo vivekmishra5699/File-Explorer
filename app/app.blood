@@ -6,7 +6,7 @@ namespace app
 pub enum Step { Go, Back, Forward, Stay }
 
 /// A folder being read.
-pub struct Going { serial: u64, tab: u64, path: Vec<u8>, step: Step, select: Vec<u8>, asked_at: u64 }
+pub struct Going { serial: u64, tab: u64, path: Vec<u8>, step: Step, select: Vec<Vec<u8>> }
 
 /// Somewhere a tab has been: a folder, and the search that was on screen in it.
 pub struct Stop { path: Vec<u8>, query: str = "", scope: i64 = 0 }
@@ -27,10 +27,11 @@ pub struct Tab {
 }
 
 /// A folder in the tree.
-pub struct Node { path: Vec<u8>, item: u64, asked: bool = false }
+/// `under` is the node above. A node that is gone keeps its number, with no `item`.
+pub struct Node { path: Vec<u8>, item: u64, under: u64, asked: bool = false, grown: bool = false }
 
 @derive(Copy, Eq)
-pub enum Lane { Folders, Trees, Looks, Shell }
+pub enum Lane { Folders, Trees, Looks, Shell, Files }
 
 pub struct Errand { lane: Lane, job: Job }
 
@@ -58,6 +59,19 @@ pub struct App {
     widths: Vec<Vec<i32>> = [[340, 135, 170, 95], [260, 150, 100, 110], [300, 400, 135, 150, 95]]
     dragging: bool = false
     last_focus: u64 = 0
+    /// How to undo what was done, newest last.
+    undos: Vec<Op> = []
+    /// File operations that are running.
+    busy: u64 = 0
+    /// Close the window once they are done.
+    closing: bool = false
+    /// Open the selected name for editing when the folder has been read.
+    edit_next: bool = false
+    /// Until when a file that shows up is taken for one made from the "New" menu, or 0.
+    new_until: u64 = 0
+    clipboard_seen: u32 = 0
+    /// The clipboard's number when cut files were pasted, or 0.
+    cut_pasted: u32 = 0
     names: Names
 }
 
@@ -200,8 +214,9 @@ pub fn App.recount(mut a: App, layout: Layout) needs { Ui, Sys } {
     let _ = Ui.invalidate(a.f.list, 0, 0)
 }
 
-/// Shows the folder rows in the view, with `select` selected and the list scrolled to `scroll`.
-pub fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64) needs { Ui, Sys } {
+/// Shows the folder rows in the view, with `select` selected and the list scrolled to `scroll`. With
+/// `bring`, scrolls further when the first selected row would be out of sight.
+pub fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64, bring: bool) needs { Ui, Sys } {
     a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
     let drives = std.hot.with_box_mut<View, bool>(a.f.view) { mut v =>
         v.searching = false
@@ -218,7 +233,7 @@ pub fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64) needs { U
             a.set_row_state(row.to_i64(), state, state)
             if first {
                 let _ = Ui.send(a.f.list, LVM_SETSELECTIONMARK, 0, row.to_i64())
-                if scroll == 0 { let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, row, 0) }
+                if bring { let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, row, 0) }
             }
             first = false
         }
@@ -296,11 +311,12 @@ pub fn App.complain(a: App, text: str) needs { Ui } {
 // ---- going places ----
 
 /// Starts reading a folder. The list changes when it has been read.
-pub fn App.go(mut a: App, path: [u8], step: Step, select: [u8]) needs { Ui } {
+pub fn App.go(mut a: App, path: [u8], step: Step, select: Vec<Vec<u8>>) needs { Ui } {
     a.serial += 1
     let tab = a.tabs[a.now].id
     let order = a.tabs[a.now].order
-    a.going = .Some(Going { serial: a.serial, tab, path: path.to_vec(), step, select: select.to_vec(), asked_at: std.perf.now_ns() })
+    a.going = .Some(Going { serial: a.serial, tab, path: path.to_vec(), step, select: select.clone() })
+    a.edit_next = false
     a.errands.push(Errand { lane: .Folders, job: .List { serial: a.serial, path: path.to_vec(), order, hidden: a.hidden, system: a.system } })
 }
 
@@ -331,11 +347,11 @@ pub fn App.refresh(mut a: App) needs { Ui } {
 }
 
 /// The name to select in `to` after leaving `from`: the folder below `to` that led to `from`.
-priv fn came_from(from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+priv fn came_from(from: Vec<u8>, to: Vec<u8>) -> Vec<Vec<u8>> {
     let at = from.clone()
     loop {
         let .Some(up) = model.parent(at) else { return [] }
-        if model.same_path(up, to) { return model.leaf(at).to_vec() }
+        if model.same_path(up, to) { return [model.leaf(at).to_vec()] }
         at = up.clone()
     }
 }
@@ -396,8 +412,8 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     }
     a.tabs[t].selected.clear()
     if g.select.len() > 0 {
-        select = [g.select.clone()]
-        scroll = 0
+        select = g.select.clone()
+        if g.step != .Stay { scroll = 0 }
     }
     a.tabs[t].path = g.path.clone()
     if !front {
@@ -414,15 +430,40 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     a.watch = watch
     a.stale_since = 0
     a.read_ms = took_ms
+    a.match_tree(listing)
     let v = a.take_view()
+    let bring = g.select.len() > 0
+    if a.new_until != 0 && g.step == .Stay && !v.searching {
+        let fresh = added(v.listing, listing)
+        if fresh.len() == 1 && std.perf.now_ns() < a.new_until {
+            select = move fresh
+            bring = true
+            a.edit_next = true
+        }
+        if select.len() == 1 && bring || std.perf.now_ns() >= a.new_until { a.new_until = 0 }
+    }
     v.listing = move listing
     let searching = v.searching
     a.put_view(move v)
-    if g.step != .Stay || !searching { a.show_listing(select, scroll) }
+    if g.step != .Stay || !searching { a.show_listing(select, scroll, bring) }
+    if a.edit_next {
+        a.edit_next = false
+        let row = a.next_row(-1, 2)
+        if row >= 0 { a.edit_name(row.to_u64()) }
+    }
     if g.step != .Stay {
         a.show_place()
         a.restore_search(then.query, then.scope)
     }
+}
+
+/// Names that are in `now` and weren't in `old`.
+priv fn added(old: model.Listing, now: model.Listing) -> Vec<Vec<u8>> {
+    let known: Set<Vec<u8>> = Set.new()
+    for i in 0..old.len() { let _ = known.insert(old.name(i).to_vec()) }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..now.len() { if !known.contains(now.name(i).to_vec()) { out.push(now.name(i).to_vec()) } }
+    out
 }
 
 /// Where a tab is now, for its history.
@@ -548,7 +589,7 @@ pub fn App.switch_to(mut a: App, to: u64) needs { Ui, Sys } {
     a.put_view(move v)
     let selected = a.tabs[to].selected.clone()
     let scroll = a.tabs[to].scroll
-    a.show_listing(selected, scroll)
+    a.show_listing(selected, scroll, false)
     a.show_place()
     a.restore_search(a.tabs[to].query.clone(), a.tabs[to].scope)
     // Read it again: it may have changed while it was behind.
@@ -558,7 +599,7 @@ pub fn App.switch_to(mut a: App, to: u64) needs { Ui, Sys } {
 pub fn App.close_tab(mut a: App, at: u64) needs { Ui, Sys } {
     if at >= a.tabs.len() { return }
     if a.tabs.len() == 1 {
-        let _ = Ui.destroy(a.f.top)
+        a.close_window()
         return
     }
     if at == a.now {
@@ -604,16 +645,22 @@ priv fn short_title(path: Vec<u8>) -> str {
 
 // ---- the tree ----
 
-/// Adds a folder to the tree and returns its number.
-priv fn App.add_branch(mut a: App, under: u64, path: [u8], title: str, opens: bool) -> u64 needs { Ui, Sys } {
+/// Below no node: the top of the tree.
+const TOP: u64 = 0xFFFF_FFFF
+
+/// Adds a folder to the tree below node `under` and returns its number. With `by_name` it goes to
+/// its place in the alphabet, otherwise to the end.
+priv fn App.add_branch(mut a: App, under: u64, path: [u8], title: str, opens: bool, by_name: bool) -> u64 needs { Ui, Sys } {
     let node = a.nodes.len()
     let text = pin(wide_name(model.bytes_of(title)))
     let icon = if path.len() == 0 { shell_icon(if node == 0 { "shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}" } else { "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" }) } else { a.branch_icon(path) }
-    // TVIF_TEXT | TVIF_IMAGE | TVIF_PARAM | TVIF_SELECTEDIMAGE | TVIF_CHILDREN; after TVI_LAST
+    // TVIF_TEXT | TVIF_IMAGE | TVIF_PARAM | TVIF_SELECTEDIMAGE | TVIF_CHILDREN; after TVI_SORT or TVI_LAST
     let item = TreeItem { mask: 0x67, text, image: icon, selected_image: icon, children: if opens { 1 } else { 0 }, param: node.to_i64() }
-    let at = Ui.send_insert(a.f.tree, TVM_INSERTITEMW, 0, TreeInsert { parent: under, after: 0xFFFF_FFFF_FFFF_0002, item }).to_u64()
+    let at = Ui.send_insert(a.f.tree, TVM_INSERTITEMW, 0, TreeInsert {
+        parent: if under == TOP { 0 } else { a.nodes[under].item }, after: if by_name { 0xFFFF_FFFF_FFFF_0003 } else { 0xFFFF_FFFF_FFFF_0002 }, item
+    }).to_u64()
     unpin(text)
-    a.nodes.push(Node { path: path.to_vec(), item: at })
+    a.nodes.push(Node { path: path.to_vec(), item: at, under })
     node
 }
 
@@ -656,23 +703,23 @@ priv fn known_folder(id: Guid) -> Vec<u8> needs { Sys } {
 
 /// Fills the tree with its two groups.
 pub fn App.fill_tree(mut a: App) needs { Ui, Sys, winapi.Kernel } {
-    let quick = a.add_branch(0xFFFF_FFFF_FFFF_0000, [], "Quick access", true)
+    let quick = a.add_branch(TOP, [], "Quick access", true, false)
     a.nodes[quick].asked = true
     let quick_item = a.nodes[quick].item
     let places: [(Guid, str); 6] = [(DESKTOP, "Desktop"), (DOWNLOADS, "Downloads"), (DOCUMENTS, "Documents"), (PICTURES, "Pictures"), (MUSIC, "Music"), (VIDEOS, "Videos")]
     for p in places {
         let path = known_folder(p.0)
         if path.len() == 0 { continue }
-        let _ = a.add_branch(quick_item, path, p.1, true)
+        let _ = a.add_branch(quick, path, p.1, true, false)
         a.want_look(path)
     }
-    let pc = a.add_branch(0xFFFF_FFFF_FFFF_0000, [], "This PC", true)
+    let pc = a.add_branch(TOP, [], "This PC", true, false)
     a.nodes[pc].asked = true
     let pc_item = a.nodes[pc].item
     let drives = read_drives()
     for i in 0..drives.len() {
         let root = drives.place(i).to_vec()
-        let _ = a.add_branch(pc_item, root, model.text_of(drives.name(i)), true)
+        let _ = a.add_branch(pc, root, model.text_of(drives.name(i)), true, false)
         a.want_look(root)
     }
     // TVE_EXPAND
@@ -686,10 +733,11 @@ pub fn App.want_look(mut a: App, path: [u8]) {
 
 /// The folders below a branch have been read.
 priv fn App.grow_branch(mut a: App, node: u64, names: Vec<Vec<u8>>) needs { Ui, Sys } {
-    if node >= a.nodes.len() { return }
+    if node >= a.nodes.len() || a.nodes[node].item == 0 { return }
+    a.nodes[node].grown = true
     let item = a.nodes[node].item
     let path = a.nodes[node].path.clone()
-    for n in names { let _ = a.add_branch(item, model.join(path, n), model.text_of(n), true) }
+    for n in names { let _ = a.add_branch(node, model.join(path, n), model.text_of(n), true, false) }
     if names.len() == 0 {
         // TVIF_CHILDREN: nothing below, so no arrow.
         let bare = TreeItem { mask: 0x40, item }
@@ -698,13 +746,49 @@ priv fn App.grow_branch(mut a: App, node: u64, names: Vec<Vec<u8>>) needs { Ui, 
     let _ = Ui.send(a.f.tree, TVM_EXPAND, 2, item.to_i64())
 }
 
+/// Adds and removes branches so the tree shows the folders that are in `listing`.
+priv fn App.match_tree(mut a: App, listing: model.Listing) needs { Ui, Sys } {
+    if !(listing.kind is .Folder) { return }
+    for node in 1..a.nodes.len() {
+        if a.nodes[node].item == 0 || !a.nodes[node].grown || !model.same_path(a.nodes[node].path, listing.path) { continue }
+        let names: Set<Vec<u8>> = Set.new()
+        for i in 0..listing.len() { if listing.rows[i].is_folder() { let _ = names.insert(listing.name(i).to_vec()) } }
+        let shown: Set<Vec<u8>> = Set.new()
+        for i in 1..a.nodes.len() {
+            if a.nodes[i].item == 0 || a.nodes[i].under != node { continue }
+            let name = model.leaf(a.nodes[i].path).to_vec()
+            if names.contains(name) { let _ = shown.insert(name) } else { a.drop_branch(i) }
+        }
+        let grew = false
+        for i in 0..listing.len() {
+            if !listing.rows[i].is_folder() || shown.contains(listing.name(i).to_vec()) { continue }
+            let _ = a.add_branch(node, model.join(listing.path, listing.name(i)), model.text_of(listing.name(i)), true, true)
+            grew = true
+        }
+        if grew || names.len() == 0 {
+            // TVIF_CHILDREN: whether there is an arrow.
+            let t = TreeItem { mask: 0x40, item: a.nodes[node].item, children: if names.len() > 0 { 1 } else { 0 } }
+            let _ = Ui.send_tree(a.f.tree, TVM_SETITEMW, 0, mut t)
+        }
+    }
+}
+
+priv fn App.drop_branch(mut a: App, node: u64) needs { Ui } {
+    let _ = Ui.send(a.f.tree, TVM_DELETEITEM, 0, a.nodes[node].item.to_i64())
+    a.nodes[node].item = 0
+    // Everything below it went too. A node always comes after the one it is under.
+    for i in node + 1..a.nodes.len() {
+        if a.nodes[i].item != 0 && a.nodes[i].under < a.nodes.len() && a.nodes[a.nodes[i].under].item == 0 { a.nodes[i].item = 0 }
+    }
+}
+
 /// Marks the folder on screen in the tree when it is already there.
 priv fn App.show_in_tree(a: App) needs { Ui } {
     let path = a.tabs[a.now].path.clone()
     let item: u64 = 0
     // The first match is in Quick access, the later one below its drive.
     for i in 1..a.nodes.len() {
-        if model.same_path(a.nodes[i].path, path) {
+        if a.nodes[i].item != 0 && model.same_path(a.nodes[i].path, path) {
             item = a.nodes[i].item
             break
         }
@@ -721,7 +805,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
         .Branch { node, names } => a.grow_branch(node, names)
         .Look { key, icon, kind } => {
             for i in 0..a.nodes.len() {
-                if a.nodes[i].path.len() == 0 || a.nodes[i].path != key { continue }
+                if a.nodes[i].item == 0 || a.nodes[i].path.len() == 0 || a.nodes[i].path != key { continue }
                 // TVIF_IMAGE | TVIF_SELECTEDIMAGE
                 let t = TreeItem { mask: 0x22, item: a.nodes[i].item, image: icon, selected_image: icon }
                 let _ = Ui.send_tree(a.f.tree, TVM_SETITEMW, 0, mut t)
@@ -735,13 +819,17 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
             let _ = Ui.send(a.f.list, LVM_REDRAWITEMS, top.to_u64(), top + page + 1)
         }
         .Failed { text } => a.complain(text)
+        .Operated { op, outcome, undoing } => {
+            a.operated(op, outcome, undoing)
+            if a.closing && a.busy == 0 { let _ = Ui.destroy(a.f.top) }
+        }
     }
 }
 
 // ---- events ----
 
 /// Handles everything the callback noted down, and sends off the looks the list wanted.
-pub fn App.settle(mut a: App) needs { Ui, Sys, std.tasks.Tasks } {
+pub fn App.settle(mut a: App) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
     loop {
         let events = std.hot.with_box_mut<Inbox, Vec<Event>>(a.f.inbox) { mut box =>
             let out = box.events.clone()
@@ -765,7 +853,7 @@ pub fn App.settle(mut a: App) needs { Ui, Sys, std.tasks.Tasks } {
     for w in wanted { a.errands.push(Errand { lane: .Looks, job: .Look(w.clone()) }) }
 }
 
-priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys, std.tasks.Tasks } {
+priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
     match e.what {
         .Tool => match e.a {
             TOOL_BACK => a.go_back()
@@ -801,9 +889,23 @@ priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys, std.tasks.Tasks } {
         }
         .Activated => {
             if e.a == 0 { a.last_focus = Ui.focus() } else if a.last_focus != 0 { let _ = Ui.set_focus(a.last_focus) }
+            a.check_cut()
         }
         .SearchTyped | .ScopePicked => a.run_search(false)
-        .Renamed | .MenuWanted => {}
+        .NameOpened => a.mark_stem(e.a.to_u64())
+        .Renamed => a.renamed(e.a.to_u64(), e.text)
+        .MenuWanted => a.menu_wanted(e.a.to_u64(), e.b.to_i32(), e.c.to_i32())
+        .CloseWanted => a.close_window()
+    }
+}
+
+/// Closes the window. While files are still being copied it only hides, and closes after.
+pub fn App.close_window(mut a: App) needs { Ui } {
+    if a.busy > 0 {
+        a.closing = true
+        let _ = Ui.show(a.f.top, 0)
+    } else {
+        let _ = Ui.destroy(a.f.top)
     }
 }
 
@@ -850,7 +952,7 @@ priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys, std.tasks.Tasks
     a.tabs[a.now].order = order
     let selected = a.selected_names()
     std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.listing.sort(order) }
-    a.show_listing(selected, 0)
+    a.show_listing(selected, 0, true)
 }
 
 // ---- keys and the mouse, before the controls see them ----
@@ -858,7 +960,7 @@ priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys, std.tasks.Tasks
 priv fn held(key: i32) -> bool needs { Ui } { Ui.key_state(key) < 0 }
 
 /// Handles a key or click that means something to the whole window. Returns whether it did.
-pub fn App.before(mut a: App, m: Msg) -> bool needs { Ui, Sys } {
+pub fn App.before(mut a: App, m: Msg) -> bool needs { std.Unsafe, Ui, Sys, Com } {
     match m.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => a.key(m.hwnd, m.wparam)
         WM_LBUTTONDOWN | WM_MBUTTONUP => {
@@ -885,7 +987,7 @@ priv fn App.click_tab(mut a: App, x: i32, y: i32, middle: bool) -> bool needs { 
     true
 }
 
-priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { Ui, Sys } {
+priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { std.Unsafe, Ui, Sys, Com } {
     let ctrl = held(VK_CONTROL)
     let shift = held(VK_SHIFT)
     let alt = held(VK_MENU)
@@ -899,6 +1001,10 @@ priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { Ui, Sys } {
             VK_RIGHT => a.go_forward()
             VK_UP => a.go_up()
             68 => a.edit_address()
+            VK_RETURN => {
+                if !list { return false }
+                a.run_verb(a.selected_paths(), "properties")
+            }
             _ => return false
         }
         return true
@@ -921,11 +1027,18 @@ priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { Ui, Sys } {
                     if key - 49 != a.now { a.switch_to(key - 49) }
                     return true
                 }
-                if list && key == 65 {
-                    a.set_row_state(-1, LVIS_SELECTED, LVIS_SELECTED)
-                    return true
+                // Shift+N
+                if key == 78 && shift { a.make_folder(); return true }
+                if !list { return false }
+                match key {
+                    // A, C, X, V, Z
+                    65 => a.set_row_state(-1, LVIS_SELECTED, LVIS_SELECTED)
+                    67 => a.to_clipboard(a.selected_paths(), false)
+                    88 => a.to_clipboard(a.selected_paths(), true)
+                    86 => a.paste()
+                    90 => a.undo()
+                    _ => return false
                 }
-                return false
             }
         }
         return true
@@ -953,6 +1066,15 @@ priv fn App.key(mut a: App, on: u64, key: u64) -> bool needs { Ui, Sys } {
         VK_BACK => {
             if !list { return false }
             a.go_back()
+        }
+        VK_DELETE => {
+            if !list { return false }
+            a.delete(a.selected_paths(), shift)
+        }
+        VK_F2 => {
+            if !list { return false }
+            let row = a.next_row(-1, 2)
+            if row >= 0 { a.edit_name(row.to_u64()) }
         }
         _ => return false
     }

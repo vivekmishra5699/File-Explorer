@@ -41,6 +41,8 @@ pub enum What {
     /// `a` is the column.
     ColumnClicked
     SelectionChanged
+    /// `a` is the row whose name is open for editing.
+    NameOpened
     /// `a` is the row, `text` the new name.
     Renamed
     /// `a` is the tree node.
@@ -53,6 +55,7 @@ pub enum What {
     Rescaled
     /// `a` is whether the window came to the front.
     Activated
+    CloseWanted
 }
 
 pub struct Event { what: What, a: i64 = 0, b: i64 = 0, c: i64 = 0, text: Vec<u8> = [] }
@@ -127,7 +130,7 @@ pub fn Frame.split_x(f: Frame, w: i32) -> i32 {
 
 @c_fn("fx_window")
 pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
-    provide { std.Unsafe, Ui, Sys } {
+    provide { std.Unsafe, Ui, Sys, Com } {
         let state = Ui.get_long(h, -21).to_u64()
         if state == 0 { return Ui.default(h, m, w, l) }
         let f = std.hot.try_with_box<Frame, Frame>(state) { f => f } ?? Frame {}
@@ -170,6 +173,16 @@ pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 note(f, Event { what: .Rescaled })
                 return 0
             }
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+                if f.menu != 0 {
+                    let result: i64 = 0
+                    if Com.menu_message(slot(f.menu, 7), f.menu, m, w, l, mut result) == 0 { return result }
+                }
+            }
+            WM_CLOSE => {
+                note(f, Event { what: .CloseWanted })
+                return 0
+            }
             WM_DESTROY => {
                 Ui.quit(0)
                 return 0
@@ -206,6 +219,12 @@ priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys } {
             LVN_ITEMACTIVATE => {
                 let row = std.ffi.Ptr.from_raw<ListNotice>(at).read().item
                 if row >= 0 { note(f, Event { what: .Opened, a: row.to_i64() }) }
+            }
+            LVN_BEGINLABELEDITW => {
+                // Drives keep their names here.
+                let fixed = std.hot.try_with_box<View, bool>(f.view) { v => !v.searching && v.listing.kind is .Drives } ?? true
+                if fixed { return 1 }
+                note(f, Event { what: .NameOpened, a: std.ffi.Ptr.from_raw<CellAsk>(at).read().item.to_i64() })
             }
             LVN_ENDLABELEDITW => {
                 let e = std.ffi.Ptr.from_raw<CellAsk>(at).read()

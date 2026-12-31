@@ -133,7 +133,9 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
         let more = a.read_log()
         a.names.next_look = if more { 0 } else { now + LOOK_EVERY }
     }
-    if a.names.disturbed && now >= a.names.next_rerun && a.searching() {
+    // Not while a name is being edited.
+    let editing = Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0
+    if a.names.disturbed && now >= a.names.next_rerun && !editing && a.searching() {
         a.names.disturbed = false
         a.run_search(true)
         a.names.next_rerun = std.perf.now_ns() + a.names.search_us * 1000 * 10
@@ -257,7 +259,7 @@ priv fn App.leave_search(mut a: App) needs { Ui, Sys } {
     a.names.asked = .None
     a.names.disturbed = false
     if !a.searching() { return }
-    a.show_listing([], 0)
+    a.show_listing([], 0, false)
 }
 
 priv fn column_of(by: index.Rank) -> model.Column {

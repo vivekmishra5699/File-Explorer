@@ -1,0 +1,117 @@
+/// Calls into Windows shell objects. An object is an address whose first word is the address of its
+/// function table; each call names its place in that table.
+namespace app
+
+@target(os: "windows")
+pub shareable extern service Com {
+    fn item_from_name(@ptr path: [u16], context: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    fn items_from_ids(count: u32, @ptr ids: [u64], mut out: u64) -> i32 = "SHCreateShellItemArrayFromIDLists"
+    fn bind(parent: u64, id: u64, context: u64, iid: Guid, mut out: u64) -> i32 = "SHBindToObject"
+
+    // IUnknown
+    @indirect fn query(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn release(fp: u64, this: u64) -> u32
+    // IShellItem and IShellItemArray
+    @indirect fn display_name(fp: u64, this: u64, kind: u32, mut out: u64) -> i32
+    @indirect fn bind_to(fp: u64, this: u64, context: u64, handler: Guid, iid: Guid, mut out: u64) -> i32
+    // IShellFolder
+    @indirect fn view_object(fp: u64, this: u64, hwnd: u64, iid: Guid, mut out: u64) -> i32
+    // IContextMenu
+    @indirect fn fill_menu(fp: u64, this: u64, menu: u64, at: u32, first: u32, last: u32, flags: u32) -> i32
+    @indirect fn invoke(fp: u64, this: u64, c: MenuCommand) -> i32
+    @indirect fn command_name(fp: u64, this: u64, command: u64, kind: u32, reserved: u64, @ptr mut out: [u16], room: u32) -> i32
+    @indirect fn menu_message(fp: u64, this: u64, m: u32, w: u64, l: i64, mut result: i64) -> i32
+    // IFileOperation
+    @indirect fn advise(fp: u64, this: u64, sink: u64, mut cookie: u32) -> i32
+    @indirect fn unadvise(fp: u64, this: u64, cookie: u32) -> i32
+    @indirect fn set_flags(fp: u64, this: u64, flags: u32) -> i32
+    @indirect fn set_owner(fp: u64, this: u64, hwnd: u64) -> i32
+    @indirect fn rename_item(fp: u64, this: u64, item: u64, @ptr name: [u16], sink: u64) -> i32
+    @indirect fn move_item(fp: u64, this: u64, item: u64, to: u64, @ptr name: [u16], sink: u64) -> i32
+    @indirect fn transfer_items(fp: u64, this: u64, items: u64, to: u64) -> i32
+    @indirect fn delete_items(fp: u64, this: u64, items: u64) -> i32
+    @indirect fn new_item(fp: u64, this: u64, place: u64, attrs: u32, @ptr name: [u16], template: u64, sink: u64) -> i32
+    @indirect fn perform(fp: u64, this: u64) -> i32
+
+    @c_symbol("fx_sink_query") fn sink_query_at() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("fx_sink_count") fn sink_count_at() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("fx_sink_ignore") fn sink_ignore_at() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("fx_sink_renamed") fn sink_renamed_at() -> std.ffi.CFn<fn(u64, u32, u64, u64, i32, u64) -> i32>
+    @c_symbol("fx_sink_moved") fn sink_moved_at() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, i32, u64) -> i32>
+    @c_symbol("fx_sink_copied") fn sink_copied_at() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, i32, u64) -> i32>
+    @c_symbol("fx_sink_deleted") fn sink_deleted_at() -> std.ffi.CFn<fn(u64, u32, u64, i32, u64) -> i32>
+    @c_symbol("fx_sink_made") fn sink_made_at() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u32, i32, u64) -> i32>
+}
+
+/// `CMINVOKECOMMANDINFOEX`.
+@repr(C) @derive(Copy)
+pub struct MenuCommand {
+    size: u32 = 104
+    mask: u32
+    hwnd: u64
+    verb: u64
+    parameters: u64 = 0
+    folder: u64 = 0
+    show: i32 = 1
+    hot_key: u32 = 0
+    icon: u64 = 0
+    title: u64 = 0
+    verb_wide: u64
+    parameters_wide: u64 = 0
+    folder_wide: u64 = 0
+    title_wide: u64 = 0
+    x: i32 = 0
+    y: i32 = 0
+}
+
+pub const IID_UNKNOWN: Guid = Guid { a: 0, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+pub const IID_SHELL_ITEM: Guid = Guid { a: 0x4382_6D1E, b: 0xE718, c: 0x42EE, d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] }
+pub const IID_SHELL_FOLDER: Guid = Guid { a: 0x0002_14E6, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+pub const IID_CONTEXT_MENU: Guid = Guid { a: 0x0002_14E4, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+pub const IID_CONTEXT_MENU2: Guid = Guid { a: 0x0002_14F4, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+pub const IID_CONTEXT_MENU3: Guid = Guid { a: 0xBCFC_E0A0, b: 0xEC17, c: 0x11D0, d: [0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19] }
+pub const IID_SINK: Guid = Guid { a: 0x04B0_F1A7, b: 0x9490, c: 0x44BC, d: [0x96, 0xE1, 0x42, 0x96, 0xA3, 0x12, 0x52, 0xE2] }
+pub const IID_FILE_OPERATION: Guid = Guid { a: 0x947A_AB5F, b: 0x0A5C, c: 0x4C13, d: [0xB4, 0xD6, 0x4B, 0xF7, 0x83, 0x6F, 0xC9, 0xF8] }
+pub const CLSID_FILE_OPERATION: Guid = Guid { a: 0x3AD0_5575, b: 0x8857, c: 0x4850, d: [0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09] }
+/// The handler that gives a set of files its menu.
+pub const BHID_UI_OBJECT: Guid = Guid { a: 0x3981_E225, b: 0xF559, c: 0x11D3, d: [0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5] }
+
+/// The address of function `n` of an object.
+pub fn slot(this: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(this).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(n)
+}
+
+pub fn let_go(this: u64) needs { std.Unsafe, Com } { if this != 0 { let _ = Com.release(slot(this, 2), this) } }
+
+/// The shell's object for one file or folder, or 0.
+pub fn shell_item(path: [u8]) -> u64 needs { Com } {
+    let out: u64 = 0
+    if Com.item_from_name(wide_name(path), 0, IID_SHELL_ITEM, mut out) != 0 { return 0 }
+    out
+}
+
+/// The shell's object for several files, which may be in different folders. 0 when none exists.
+pub fn shell_items(paths: Vec<Vec<u8>>) -> u64 needs { Sys, Com } {
+    let ids: Vec<u64> = []
+    for p in paths {
+        let id: u64 = 0
+        let attrs: u32 = 0
+        if Sys.parse_name(wide_name(p), 0, mut id, 0, mut attrs) == 0 && id != 0 { ids.push(id) }
+    }
+    let out: u64 = 0
+    if ids.len() > 0 { if Com.items_from_ids(ids.len().to_u32(), ids, mut out) != 0 { out = 0 } }
+    for id in ids { Sys.com_free(id) }
+    out
+}
+
+/// The path of a shell item, or nothing when it isn't a file.
+pub fn item_file(item: u64) -> Vec<u8> needs { std.Unsafe, Sys, Com } {
+    if item == 0 { return [] }
+    let text: u64 = 0
+    // SIGDN_FILESYSPATH
+    if Com.display_name(slot(item, 5), item, 0x8005_8000, mut text) != 0 { return [] }
+    let path = text_at(text)
+    Sys.com_free(text)
+    path
+}

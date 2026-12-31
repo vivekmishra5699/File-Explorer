@@ -13,6 +13,8 @@ pub enum Job {
     Open { path: Vec<u8>, place: Vec<u8>, verb: str }
     /// Reads a file so that Windows has it in memory.
     Warm { path: str }
+    /// Copies, moves, renames or deletes.
+    Operate { op: Op, undoing: bool }
 }
 
 pub enum News {
@@ -21,6 +23,7 @@ pub enum News {
     Branch { node: u64, names: Vec<Vec<u8>> }
     Look { key: Vec<u8>, icon: i32, kind: str }
     Failed { text: str }
+    Operated { op: Op, outcome: Outcome, undoing: bool }
 }
 
 const FIND_SIZE: u64 = 592
@@ -126,7 +129,7 @@ priv fn tell(desk: Desk, news: std.sync.Channel<News>, move item: News) needs { 
 }
 
 /// Runs until its channel is closed.
-pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { Sys, winapi.Kernel } {
+pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.Unsafe, Sys, Com, winapi.Kernel } {
     // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
     let _ = Sys.com_start(0, 6)
     loop {
@@ -138,7 +141,7 @@ pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News
     Sys.com_stop()
 }
 
-priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { Sys, winapi.Kernel } {
+priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { std.Unsafe, Sys, Com, winapi.Kernel } {
     match move j {
         .List { serial, path, order, hidden, system } => {
             let begun = std.perf.now_ns()
@@ -166,6 +169,10 @@ priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { Sy
         }
         .Open { path, place, verb } => open_file(desk, news, path, place, verb)
         .Warm { path } => warm(path)
+        .Operate { op, undoing } => {
+            let outcome = perform(desk.hwnd, op)
+            tell(desk, news, .Operated { op: move op, outcome: move outcome, undoing })
+        }
     }
 }
 

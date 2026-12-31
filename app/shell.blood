@@ -1,0 +1,396 @@
+/// The right-click menu of Windows itself, and the clipboard, so files can go to and from File
+/// Explorer. All of it runs on the window's thread, as the shell requires.
+namespace app
+
+/// Most files to act on at once.
+const MOST_FILES: u64 = 10_000
+
+const OWN_FIRST: u32 = 0x7001
+const OWN_LOCATION: u32 = 0x7001
+const OWN_NEW_TAB: u32 = 0x7002
+const OWN_REFRESH: u32 = 0x7003
+const OWN_UNDO: u32 = 0x7004
+const OWN_PASTE: u32 = 0x7005
+
+pub fn App.selected_paths(a: App) -> Vec<Vec<u8>> needs { Ui } {
+    let rows = a.selected_rows(MOST_FILES + 1)
+    if rows.len() > MOST_FILES {
+        a.complain("Too many files are selected. Pick 10,000 or fewer.")
+        return []
+    }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let out: Vec<Vec<u8>> = []
+    for r in rows {
+        let p = v.path(m.view_of(), r)
+        if p.len() > 0 { out.push(move p) }
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    out
+}
+
+// ---- menus ----
+
+/// The menu of a set of files, or 0.
+priv fn files_menu(paths: Vec<Vec<u8>>) -> u64 needs { std.Unsafe, Sys, Com } {
+    let set = shell_items(paths)
+    if set == 0 { return 0 }
+    defer { let_go(set) }
+    let menu: u64 = 0
+    if Com.bind_to(slot(set, 3), set, 0, BHID_UI_OBJECT, IID_CONTEXT_MENU, mut menu) != 0 { return 0 }
+    menu
+}
+
+/// The menu of the empty space in a folder, or 0.
+priv fn folder_menu(hwnd: u64, path: Vec<u8>) -> u64 needs { std.Unsafe, Sys, Com } {
+    let id: u64 = 0
+    let attrs: u32 = 0
+    if Sys.parse_name(wide_name(path), 0, mut id, 0, mut attrs) != 0 { return 0 }
+    defer { Sys.com_free(id) }
+    let folder: u64 = 0
+    if Com.bind(0, id, 0, IID_SHELL_FOLDER, mut folder) != 0 { return 0 }
+    defer { let_go(folder) }
+    let menu: u64 = 0
+    if Com.view_object(slot(folder, 8), folder, hwnd, IID_CONTEXT_MENU, mut menu) != 0 { return 0 }
+    menu
+}
+
+/// Shows the menu that goes with where the mouse, or the keyboard, asked for it.
+pub fn App.menu_wanted(mut a: App, on: u64, x: i32, y: i32) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+    let at = Point { x, y }
+    let keyboard = x == -1 && y == -1
+    if on == a.f.list {
+        let row = a.next_row(-1, 2)
+        if keyboard {
+            let r = Rect {}
+            if row >= 0 { let _ = Ui.send_rect(a.f.list, LVM_GETITEMRECT, row.to_u64(), mut r) }
+            at = Point { x: r.left + a.f.px(30), y: r.bottom }
+            let _ = Ui.to_screen(a.f.list, mut at)
+        }
+        if row >= 0 {
+            let paths = a.selected_paths()
+            if paths.len() > 0 { a.show_menu(paths, at, true) }
+        } else {
+            a.show_menu([], at, true)
+        }
+        return
+    }
+    if on == a.f.tree {
+        let node = a.node_at(at, keyboard)
+        if keyboard {
+            let r = Rect {}
+            let _ = Ui.window_rect(a.f.tree, mut r)
+            at = Point { x: r.left + a.f.px(40), y: r.top + a.f.px(40) }
+        }
+        if node < a.nodes.len() && a.nodes[node].path.len() > 0 { a.show_menu([a.nodes[node].path.clone()], at, false) }
+    }
+}
+
+/// The tree node at a place on the screen, or the marked one.
+priv fn App.node_at(a: App, at: Point, keyboard: bool) -> u64 needs { Ui } {
+    let item: u64 = 0
+    if keyboard {
+        // TVGN_CARET
+        item = Ui.send(a.f.tree, TVM_GETNEXTITEM, 9, 0).to_u64()
+    } else {
+        let p = at
+        let _ = Ui.to_client(a.f.tree, mut p)
+        let hit = TreeHit { x: p.x, y: p.y }
+        let _ = Ui.send_tree_hit(a.f.tree, TVM_HITTEST, 0, mut hit)
+        item = hit.item
+    }
+    if item == 0 { return a.nodes.len() }
+    for i in 0..a.nodes.len() { if a.nodes[i].item == item { return i } }
+    a.nodes.len()
+}
+
+/// Shows the shell's menu for some files, or for the folder on screen when there are none, and does
+/// what was picked.
+priv fn App.show_menu(mut a: App, paths: Vec<Vec<u8>>, at: Point, in_list: bool) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+    let here = a.tabs[a.now].path.clone()
+    let object = if paths.len() > 0 { files_menu(paths) } else if here.len() > 0 && !a.searching() { folder_menu(a.f.top, here) } else { 0 }
+    let menu = Ui.create_menu()
+    let single_folder = paths.len() == 1 && is_folder_path(paths[0])
+    // CMF_EXPLORE | CMF_CANRENAME, and CMF_EXTENDEDVERBS with Shift held
+    let flags: u32 = 0x14 | (if Ui.key_state(VK_SHIFT) < 0 { 0x100 } else { 0 })
+    if object != 0 { let _ = Com.fill_menu(slot(object, 3), object, menu, 0, 1, 0x7000, flags) }
+    let own: Vec<(u32, str)> = []
+    if single_folder { own.push((OWN_NEW_TAB, "Open in new tab")) }
+    if paths.len() == 1 && in_list && a.searching() { own.push((OWN_LOCATION, "Open file location")) }
+    if paths.len() == 0 {
+        own.push((OWN_REFRESH, "Refresh"))
+        if can_paste() && here.len() > 0 && !a.searching() { own.push((OWN_PASTE, "Paste")) }
+        if a.undos.len() > 0 { own.push((OWN_UNDO, "Undo")) }
+    }
+    if own.len() > 0 {
+        // MF_BYPOSITION | MF_SEPARATOR
+        if object != 0 { let _ = Ui.insert_menu(menu, 0, 0xC00, 0, winapi.wide("")) }
+        for i in 0..own.len() {
+            let one = own[own.len() - 1 - i].clone()
+            let _ = Ui.insert_menu(menu, 0, 0x400, one.0.to_u64(), winapi.wide(one.1))
+        }
+    }
+    let third: u64 = 0
+    if object != 0 { let _ = Com.query(slot(object, 0), object, IID_CONTEXT_MENU3, mut third) }
+    a.f.menu = third
+    a.share_frame()
+    // TPM_RETURNCMD | TPM_RIGHTBUTTON
+    let picked = Ui.track_menu(menu, 0x102, at.x, at.y, a.f.top, 0)
+    a.f.menu = 0
+    a.share_frame()
+    if picked >= OWN_FIRST {
+        match picked {
+            OWN_NEW_TAB => a.open_tab(paths[0], false)
+            OWN_LOCATION => a.go(model.parent(paths[0]) ?? [], .Go, [model.leaf(paths[0]).to_vec()])
+            OWN_UNDO => a.undo()
+            OWN_PASTE => a.paste()
+            _ => a.refresh()
+        }
+    } else if picked > 0 && object != 0 {
+        a.do_picked(object, picked - 1, paths, at, in_list)
+    }
+    let_go(third)
+    let_go(object)
+    let _ = Ui.destroy_menu(menu)
+}
+
+/// Whether the clipboard holds files, or things that can become files.
+priv fn can_paste() -> bool needs { Ui } {
+    Ui.has_clipboard(15) != 0 || Ui.has_clipboard(Ui.clipboard_format(winapi.wide("FileGroupDescriptorW"))) != 0
+}
+
+priv fn is_folder_path(path: Vec<u8>) -> bool needs { Sys } {
+    let attrs = Sys.attributes(wide_path(path))
+    attrs != 0xFFFF_FFFF && (attrs & model.ATTR_FOLDER) != 0
+}
+
+/// Runs a command of the shell's menu. The ones this window has its own way for go that way, so
+/// undo and the faded look of cut files work.
+priv fn App.do_picked(mut a: App, object: u64, command: u32, paths: Vec<Vec<u8>>, at: Point, in_list: bool) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+    let buffer: Vec<u16> = Vec.filled(128, 0)
+    // GCS_VERBW
+    let named = Com.command_name(slot(object, 5), object, command.to_u64(), 4, 0, mut buffer, 128) == 0
+    let verb = if named { winapi.narrow(buffer).lower() } else { "" }
+    if verb == "open" && paths.len() == 1 && is_folder_path(paths[0]) {
+        a.go(paths[0], .Go, [])
+        return
+    }
+    if verb == "copy" && paths.len() > 0 { a.to_clipboard(paths, false); return }
+    if verb == "cut" && paths.len() > 0 { a.to_clipboard(paths, true); return }
+    if verb == "delete" && paths.len() > 0 { a.delete(paths, Ui.key_state(VK_SHIFT) < 0); return }
+    if verb == "newfolder" { a.make_folder(); return }
+    // Something from the "New" menu: open its name for editing when it shows up.
+    if paths.len() == 0 { a.new_until = std.perf.now_ns() + 10_000 * MS }
+    if verb == "rename" && in_list {
+        let row = a.next_row(-1, 2)
+        if row >= 0 { a.edit_name(row.to_u64()) }
+        return
+    }
+    let folder = pin(wide_name(a.tabs[a.now].path))
+    // CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK
+    let _ = Com.invoke(slot(object, 4), object, MenuCommand {
+        mask: 0x2010_4000, hwnd: a.f.top, verb: command.to_u64(), verb_wide: command.to_u64(), folder_wide: folder, x: at.x, y: at.y
+    })
+    unpin(folder)
+}
+
+/// Runs one named command of the shell's menu, such as `properties`.
+pub fn App.run_verb(a: App, paths: Vec<Vec<u8>>, verb: str) needs { std.Unsafe, Ui, Sys, Com } {
+    let object = if paths.len() > 0 { files_menu(paths) } else { folder_menu(a.f.top, a.tabs[a.now].path) }
+    if object == 0 { return }
+    let menu = Ui.create_menu()
+    let _ = Com.fill_menu(slot(object, 3), object, menu, 0, 1, 0x7000, 4)
+    let bytes = std.bytes.of_str(verb)
+    if bytes.len() % 2 == 0 { bytes.push(0) }
+    bytes.push(0)
+    // The same word as 8-bit text, packed into 16-bit units.
+    let narrow: Vec<u16> = []
+    for i in 0..bytes.len() / 2 { narrow.push(std.bytes.load_u16_le(bytes, i * 2)) }
+    narrow.push(0)
+    let small = pin(narrow)
+    let wide = pin(winapi.wide(verb))
+    let _ = Com.invoke(slot(object, 4), object, MenuCommand { mask: 0x4000, hwnd: a.f.top, verb: small, verb_wide: wide })
+    unpin(small)
+    unpin(wide)
+    let _ = Ui.destroy_menu(menu)
+    let_go(object)
+}
+
+// ---- the clipboard ----
+
+/// The clipboard's way to say whether pasting copies or moves.
+priv fn effect_format() -> u32 needs { Ui } { Ui.clipboard_format(winapi.wide("Preferred DropEffect")) }
+
+/// Puts bytes in memory the clipboard can own.
+priv fn global_copy(units: Vec<u16>) -> u64 needs { Ui, Sys } {
+    // GMEM_MOVEABLE
+    let handle = Ui.global_alloc(2, units.len() * 2)
+    if handle == 0 { return 0 }
+    let at = Ui.global_lock(handle)
+    Sys.copy_out(at, units, units.len() * 2)
+    let _ = Ui.global_unlock(handle)
+    handle
+}
+
+/// Copies or cuts files, the way File Explorer does it.
+pub fn App.to_clipboard(mut a: App, paths: Vec<Vec<u8>>, cut: bool) needs { Ui, Sys } {
+    if paths.len() == 0 || Ui.open_clipboard(a.f.top) == 0 { return }
+    // DROPFILES: 20 bytes, with the offset of the list first and "wide" last.
+    let list: Vec<u16> = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    for p in paths { list.append_copy(wide_name(p)) }
+    list.push(0)
+    let _ = Ui.empty_clipboard()
+    // CF_HDROP
+    let _ = Ui.set_clipboard(15, global_copy(list))
+    // DROPEFFECT_MOVE, or DROPEFFECT_COPY | DROPEFFECT_LINK
+    let effect: Vec<u16> = [if cut { 2 } else { 5 }, 0]
+    let _ = Ui.set_clipboard(effect_format(), global_copy(effect))
+    let _ = Ui.close_clipboard()
+    a.clipboard_seen = Ui.clipboard_number()
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v =>
+        v.cut = Set.new()
+        if cut { for p in paths { let _ = v.cut.insert(index.fold_ascii(p)) } }
+    }
+    let _ = Ui.invalidate(a.f.list, 0, 0)
+}
+
+/// Stops showing files as cut once something else is on the clipboard.
+pub fn App.check_cut(mut a: App) needs { Ui } {
+    let now = Ui.clipboard_number()
+    if now == a.clipboard_seen { return }
+    a.clipboard_seen = now
+    let had = std.hot.with_box_mut<View, bool>(a.f.view) { mut v =>
+        let any = v.cut.len() > 0
+        v.cut = Set.new()
+        any
+    }
+    if had { let _ = Ui.invalidate(a.f.list, 0, 0) }
+}
+
+/// Pastes what is on the clipboard into the folder on screen.
+pub fn App.paste(mut a: App) needs { std.Unsafe, Ui, Sys, Com } {
+    let to = a.tabs[a.now].path.clone()
+    if to.len() == 0 || a.searching() {
+        let _ = Ui.beep(0)
+        return
+    }
+    if Ui.has_clipboard(15) == 0 {
+        // Not plain files but, say, files inside a zip: the folder's own menu knows how to paste them.
+        if can_paste() { a.run_verb([to], "paste") } else { let _ = Ui.beep(0) }
+        return
+    }
+    if Ui.open_clipboard(a.f.top) == 0 { return }
+    let files: Vec<Vec<u8>> = []
+    let drop = Ui.get_clipboard(15)
+    let count = if drop == 0 { 0 } else { Ui.drop_file(drop, 0xFFFF_FFFF, 0, 0) }
+    for i in 0..count {
+        let n = Ui.drop_file(drop, i, 0, 0)
+        let name: Vec<u16> = Vec.filled(n.to_u64() + 1, 0)
+        let _ = Ui.drop_file_name(drop, i, mut name, n + 1)
+        files.push(narrow_name(name))
+    }
+    let cut = false
+    let effect = Ui.get_clipboard(effect_format())
+    if effect != 0 {
+        let at = Ui.global_lock(effect)
+        if at != 0 { cut = (std.ffi.Ptr.from_raw<u32>(at).read() & 2) != 0 }
+        let _ = Ui.global_unlock(effect)
+    }
+    let _ = Ui.close_clipboard()
+    if files.len() == 0 { return }
+    if cut {
+        a.cut_pasted = Ui.clipboard_number()
+        a.operate(.Move { items: move files, to })
+    } else {
+        a.operate(.Copy { items: move files, to })
+    }
+}
+
+/// After cut files were moved, they can't be pasted again.
+pub fn App.finish_cut(mut a: App) needs { Ui } {
+    if a.cut_pasted == 0 { return }
+    if Ui.clipboard_number() == a.cut_pasted && Ui.open_clipboard(a.f.top) != 0 {
+        let _ = Ui.empty_clipboard()
+        let _ = Ui.close_clipboard()
+    }
+    a.cut_pasted = 0
+}
+
+// ---- operations ----
+
+pub fn App.operate(mut a: App, move op: Op) {
+    a.busy += 1
+    a.errands.push(Errand { lane: .Files, job: .Operate { op: move op, undoing: false } })
+}
+
+pub fn App.undo(mut a: App) needs { Ui } {
+    if a.undos.try_pop() is .Some(op) {
+        a.busy += 1
+        a.errands.push(Errand { lane: .Files, job: .Operate { op: op.clone(), undoing: true } })
+    } else {
+        let _ = Ui.beep(0)
+    }
+}
+
+pub fn App.delete(mut a: App, paths: Vec<Vec<u8>>, forever: bool) {
+    if paths.len() == 0 { return }
+    for p in paths { if model.is_drive(p) { return } }
+    if forever { a.operate(.Erase(paths.clone())) } else { a.operate(.Recycle(paths.clone())) }
+}
+
+pub fn App.make_folder(mut a: App) needs { Ui } {
+    let place = a.tabs[a.now].path.clone()
+    if place.len() == 0 || a.searching() {
+        let _ = Ui.beep(0)
+        return
+    }
+    a.operate(.Make { place, name: b"New folder" })
+}
+
+/// Starts editing the name of a row.
+pub fn App.edit_name(a: App, row: u64) needs { Ui } {
+    a.focus_list()
+    let _ = Ui.send(a.f.list, LVM_EDITLABELW, row, 0)
+}
+
+/// The name of a row is open for editing: mark the part before the extension.
+pub fn App.mark_stem(a: App, row: u64) needs { Ui } {
+    let edit = Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0).to_u64()
+    if edit == 0 { return }
+    let .Some(e) = a.row_entry(row) else { return }
+    let stem = if e.is_folder() { e.name.len() } else { model.stem_len(e.name) }
+    let _ = Ui.send(edit, EM_SETSEL, 0, wide_name(e.name.view_of()[0..stem]).len().to_i64() - 1)
+}
+
+/// A new name was typed for a row.
+pub fn App.renamed(mut a: App, row: u64, typed: Vec<u8>) needs { Ui } {
+    let .Some(e) = a.row_entry(row) else { return }
+    let name = model.bytes_of(model.text_of(typed).trim())
+    if name.len() == 0 || name == e.name { return }
+    for b in name {
+        if b < 32 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            a.complain("A name can't contain any of these:  \\ / : * ? \" < > |")
+            return
+        }
+    }
+    a.operate(.Rename { path: a.row_path(row), name })
+}
+
+/// An operation is done: remember how to undo it, and select what it made.
+pub fn App.operated(mut a: App, op: Op, outcome: Outcome, undoing: bool) needs { Ui } {
+    a.busy -= 1
+    if !outcome.trouble.is_empty() { a.complain(outcome.trouble) }
+    if op is .Move { .. } && outcome.made.len() > 0 { a.finish_cut() }
+    if !undoing && outcome.undo is .Some(back) {
+        if a.undos.len() >= 50 { let _ = a.undos.try_remove(0) }
+        a.undos.push(back.clone())
+    }
+    let here = a.tabs[a.now].path.clone()
+    let names: Vec<Vec<u8>> = []
+    for p in outcome.made { if model.parent(p) is .Some(up) { if model.same_path(up, here) { names.push(model.leaf(p).to_vec()) } } }
+    if a.searching() { return }
+    let edit = op is .Make { .. } && names.len() == 1
+    a.go(here, .Stay, names)
+    if a.going is .Some(_) { a.edit_next = edit }
+}
