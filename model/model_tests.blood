@@ -107,3 +107,61 @@ test "results from several folders can be put together" {
     assert d.path_of(0) == b(r"D:\Two\z.txt")
     assert d.rows[0].size == 3
 }
+
+priv fn answer(text: str) -> str { work_out(text) ?? "nothing" }
+
+test "sums are worked out" {
+    assert answer("2+3*4") == "14"
+    assert answer("(2+3)*4") == "20"
+    assert answer("10/4") == "2.5"
+    assert answer("0.1+0.2") == "0.3"
+    assert answer("1,250 * 3") == "3750"
+    assert answer("18% of 2,500") == "450"
+    assert answer("2^10") == "1024"
+    assert answer("2^-1") == "0.5"
+    assert answer("sqrt(16)+1") == "5"
+    assert answer("12 x 12") == "144"
+    assert answer("-5+2") == "-3"
+    assert answer("1/3") == "0.3333333333"
+    assert answer("7*(1+1") == "14"
+    assert answer("=5*5") == "25"
+    assert answer("99999.5+0.75") == "100000.25"
+}
+
+test "other texts are no sums" {
+    for t in ["", "42", "report", "x", "1.2.3", "a+b", "c++", "5 5", "2024", "1/0", "node-js", "3d", "*.pdf", "2^9999"] { assert work_out(t) is .None }
+    assert looks_like_date("2024-12-31")
+    assert looks_like_date("12/31/2026")
+    assert !looks_like_date("12 - 3")
+    assert !looks_like_date("2024")
+}
+
+test "what was opened is kept" {
+    let list: Vec<Recent> = []
+    remember(mut list, RECENT_FILE, b"C:\\a\\Report.txt", b"Report.txt", 100)
+    remember(mut list, RECENT_PROGRAM, b"Some.App", b"Some\tApp", 200)
+    remember(mut list, RECENT_FILE, b"c:\\A\\report.txt", b"Report.txt", 300)
+    assert list.len() == 2 && list[0].uses == 2 && list[0].last == 300
+    let back = read_recents(write_recents(list))
+    assert back.len() == 2 && back[0].target == b"c:\\A\\report.txt" && back[0].uses == 2 && back[0].kind == RECENT_FILE
+    assert back[1].name == b"Some App" && back[1].last == 200
+    // Lines that make no sense are passed over.
+    assert read_recents(b"\nf\t1\t2\tx\nf\tone\t2\tx\ty\nf\t1\t2\tx\ty\nf\t3").len() == 1
+    for i in 0..300u64 { remember(mut list, RECENT_FILE, bytes_of("D:\\$i"), b"x", i) }
+    assert list.len() == 200 && list[0].target == b"D:\\299"
+    let day: u64 = 864_000_000_000
+    let r = Recent { kind: RECENT_FILE, target: [], name: [], uses: 50, last: day * 100 }
+    assert r.pull(day * 101) == 18 && r.pull(day * 120) == 15 && r.pull(day * 400) == 12
+}
+
+test "names fit by words and first letters" {
+    let code = b"Visual Studio Code"
+    assert name_level(index.Query.parse("code"), code) == .Some(3)
+    assert name_level(index.Query.parse("visual"), code) == .Some(1)
+    assert name_level(index.Query.parse("vsc"), code) == .Some(2)
+    assert name_level(index.Query.parse("vsx"), code) == .None
+    assert name_level(index.Query.parse("sound"), b"Sound") == .Some(0)
+    let found: Vec<str> = []
+    for p in PAGES { if p.level(index.Query.parse("wallpaper")) is .Some(_) { found.push(p.name.clone()) } }
+    assert found.len() == 1 && found[0] == "Background"
+}

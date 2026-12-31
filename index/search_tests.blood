@@ -473,3 +473,59 @@ test "only changes that matter disturb a search" {
         assert item_now(ix, o, item) is .None
     }
 }
+
+test "the best few are the ones people mean" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let docs = c.add(5, "Documents", true)
+        let windows = c.add(5, "Windows", true)
+        let deep = c.add(windows, "System32", true)
+        let work = c.add(5, "Work", true)
+        let modules = c.add(work, "node_modules", true)
+        c.add(modules, "report", true)
+        c.add(deep, "report.dll", false)
+        c.add(docs, "Yearly Report.docx", false)
+        c.add(docs, "report-2024.pdf", false)
+        c.add(docs, "Report.pdf", false)
+        c.add(docs, "unreported.txt", false)
+        c.add(docs, "myReport.txt", false)
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        let q = Query.parse("report")
+        // The same with and without the noise worked out before.
+        for _ in 0..2 {
+            let found = search(ix, o, q, .None)
+            assert found.len() == 7
+            let best: Vec<str> = [std.text.from_utf8_lossy(item_path(ix, o, b.item)) for b in best_of(ix, o, q, found, 10, 0)]
+            assert best == [
+                r"C:\Documents\Report.pdf", r"C:\Documents\report-2024.pdf", r"C:\Work\node_modules\report", r"C:\Windows\System32\report.dll"
+                r"C:\Documents\myReport.txt", r"C:\Documents\Yearly Report.docx", r"C:\Documents\unreported.txt"
+            ]
+            assert [b.item for b in best_of(ix, o, q, found, 3, 0)] == [b.item for b in best_of(ix, o, q, found, 10, 0)][0..3].to_vec()
+            o.noise = noise_of(ix)
+        }
+        assert !is_noisy(ix, o, search(ix, o, Query.parse("documents"), .None)[0])
+        assert is_noisy(ix, o, search(ix, o, Query.parse("system32"), .None)[0])
+    }
+}
+
+priv fn level(text: str, name: str) -> u32 { fit_level(Query.parse(text), std.bytes.of_str(name)) }
+
+test "how well a name fits" {
+    assert level("notes", "Notes") == 0
+    assert level("notes", "notes.txt") == 0
+    assert level("notes", "notes old.txt") == 1
+    assert level("tax 24", "Tax return 24.pdf") == 2
+    assert level("24 tax", "My Tax return 24.pdf") == 3
+    assert level("ax", "Tax.pdf") == 4
+    assert level("report", "myReport.txt") == 3
+}
+
+priv fn marks(name: str, words: Vec<Vec<u8>>) -> Vec<(u64, u64)> { marks_of(std.bytes.of_str(name), words) }
+
+test "marks show what was searched for" {
+    assert marks("Tax Return.pdf", [b"return".to_vec(), b"tax".to_vec()]) == [(0u64, 3u64), (4u64, 10u64)]
+    assert marks("banana", [b"an".to_vec(), b"na".to_vec()]) == [(1u64, 4u64)]
+    assert marks("abc", [b"x".to_vec(), []]).len() == 0
+}

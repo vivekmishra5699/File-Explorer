@@ -159,6 +159,8 @@ pub struct Overlay {
     loose: Vec<u32>
     /// `letters_of` the snapshot, for faster searches. Empty until someone has worked it out.
     letters: Vec<u64>
+    /// `noise_of` the snapshot, to pick the best results fast. Empty until then as well.
+    noise: Vec<u8>
     /// Files the overlay speaks for, with their names' places in `extras`.
     files: Map<u64, Vec<u32>>
     /// Goes up with every batch, so callers can tell when results are out of date.
@@ -168,7 +170,7 @@ pub struct Overlay {
 pub fn Overlay.new(count: u64) -> Overlay {
     Overlay {
         dead: Vec.filled(count / 64 + 1, 0), dead_count: 0, extras: [], alive_extras: 0
-        text: [], spans: [], order: [], slots: [], loose: [], letters: []
+        text: [], spans: [], order: [], slots: [], loose: [], letters: [], noise: []
         files: Map.new(), version: 0
     }
 }

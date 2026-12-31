@@ -1,0 +1,157 @@
+/// The few results someone most likely means, for when there is room for only a handful. A search
+/// lists names in order; here a file in Documents beats one of the same name deep inside Windows.
+namespace index
+
+/// Hits that are looked at. The names that start with the first word come first among them.
+const MOST_LOOKED_AT: u64 = 100_000
+const BEST_TILE: u64 = 8_192
+
+const ATTR_HIDDEN: u32 = 2
+
+/// A result and how well it fits: a lower `rank` is better, in steps of 10.
+@derive(Copy)
+pub struct Best { item: u32, rank: u32, key: u64 }
+
+/// Added to the rank of what is in a folder people don't keep their own things in.
+pub const NOISE_RANK: u32 = 30
+
+// ---- how well a name fits ----
+
+priv fn is_word_byte(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
+
+/// Whether a word begins at `i`: after a space or sign, or at a capital as in `myReport`.
+priv fn word_begins(name: [u8], i: u64) -> bool {
+    if i == 0 || !is_word_byte(name[i - 1]) { return true }
+    name[i] >= 'A' && name[i] <= 'Z' && name[i - 1] >= 'a' && name[i - 1] <= 'z'
+}
+
+/// Whether `word`, in lower case, is in the name at the start of one of its words.
+priv fn has_word(name: [u8], word: [u8]) -> bool {
+    if word.len() == 0 { return true }
+    if word.len() > name.len() { return false }
+    for i in 0..name.len() - word.len() + 1 {
+        if fold_byte(name[i]) == word[0] && word_begins(name, i) && starts_with_folded(name[i..name.len()], word) { return true }
+    }
+    false
+}
+
+/// How well a name that `q` finds fits it: 0 when it is the name, 1 when the name starts with it, 2
+/// and 3 when every word starts a word in the name, 4 otherwise.
+pub fn fit_level(q: Query, name: [u8]) -> u32 {
+    if starts_with_folded(name, q.whole) {
+        let n = q.whole.len()
+        return if name.len() == n || name[n] == '.' { 0 } else { 1 }
+    }
+    for t in q.terms { if t.glob || !has_word(name, t.text) { return 4 } }
+    if q.terms.len() > 0 && starts_with_folded(name, q.terms[0].text) { 2 } else { 3 }
+}
+
+// ---- noise ----
+
+/// Folders full of files nobody made by hand, wherever they are.
+const NOISY: [str; 4] = ["node_modules", "__pycache__", "site-packages", "winsxs"]
+/// The same, right on a drive.
+const NOISY_ON_DRIVE: [str; 6] = ["windows", "program files", "program files (x86)", "programdata", "windows.old", "system volume information"]
+
+priv fn is_one_of(name: [u8], list: [str]) -> bool {
+    for l in list { if name.len() == l.len() && starts_with_folded(name, std.bytes.of_str(l)) { return true } }
+    false
+}
+
+priv fn noisy_folder(name: [u8], attrs: u32, on_drive: bool) -> bool {
+    if name.len() == 0 || name[0] == '.' || name[0] == '$' || (attrs & ATTR_HIDDEN) != 0 { return true }
+    is_one_of(name, NOISY) || on_drive && is_one_of(name, NOISY_ON_DRIVE)
+}
+
+/// For every folder in the snapshot, whether it is noisy or in a noisy one: `INSIDE` or `OUTSIDE`.
+pub fn noise_of(ix: Index) -> Vec<u8> {
+    let state: Vec<u8> = Vec.filled(ix.count, UNKNOWN)
+    let trail: Vec<u64> = []
+    for e in 0..ix.count {
+        if state[e] != UNKNOWN || (ix.attrs(e) & ATTR_DIRECTORY) == 0 { continue }
+        trail.clear()
+        let at = e
+        let answer = OUTSIDE
+        loop {
+            trail.push(at)
+            let up = ix.parent(at)
+            if noisy_folder(ix.name(at), ix.attrs(at), up >= ROOT_PARENT) { answer = INSIDE; break }
+            if up >= ROOT_PARENT || trail.len() > 1024 { break }
+            at = up.to_u64()
+            if state[at] != UNKNOWN { answer = state[at]; break }
+        }
+        for t in trail { state[t] = answer }
+    }
+    state
+}
+
+/// Whether an item is hidden or in a noisy folder.
+pub fn is_noisy(ix: Index, o: Overlay, item: u32) -> bool {
+    if (item_attrs(ix, o, item) & ATTR_HIDDEN) != 0 { return true }
+    let known = o.noise.len() == ix.count
+    let at: Up = if item_is_folder(ix, o, item) { .Folder(item) } else { item_parent(ix, o, item) }
+    for _ in 0..1024u64 {
+        match at {
+            .Root(_) => return false
+            .Lost => return true
+            .Folder(f) => {
+                if known && f < ix.count && !is_dead(o.dead, f.to_u64()) { return o.noise[f.to_u64()] == INSIDE }
+                at = item_parent(ix, o, f)
+                if noisy_folder(item_name(ix, o, f), item_attrs(ix, o, f), at is .Root(_)) { return true }
+            }
+        }
+    }
+    true
+}
+
+// ---- picking ----
+
+/// The best `limit` of `found`, best first. `now` is the time in the unit of file times.
+pub fn best_of(ix: Index, o: Overlay, q: Query, found: Vec<u32>, limit: u64, now: u64) -> Vec<Best> needs { std.tasks.Tasks } {
+    let n = if found.len() < MOST_LOOKED_AT { found.len() } else { MOST_LOOKED_AT }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < n {
+        starts.push(at)
+        at += BEST_TILE
+    }
+    let parts: Vec<Vec<Best>> = std.tasks.par_map_dynamic(starts, 1, { from =>
+        let out: Vec<Best> = []
+        let to = if from + BEST_TILE < n { from + BEST_TILE } else { n }
+        for i in from..to { keep_best(ix, o, q, found[i], limit, now, mut out) }
+        out
+    })
+    let all: Vec<Best> = []
+    for p in parts { for b in p { all.push(b) } }
+    all.sort_by { a, b => a.key.cmp(b.key) }
+    all.truncate(limit)
+    all
+}
+
+const DAY: u64 = 864_000_000_000
+
+/// Puts an item in `out`, a list of at most `limit` in order, if it belongs there.
+priv fn keep_best(ix: Index, o: Overlay, q: Query, item: u32, limit: u64, now: u64, mut out: Vec<Best>) {
+    let name = item_name(ix, o, item)
+    let level = fit_level(q, name) * 10
+    // Most hits are ruled out by their name alone.
+    if out.len() == limit && level.to_u64() > out[limit - 1].key >> 56 { return }
+    let rank = level + if is_noisy(ix, o, item) { NOISE_RANK } else { 0 }
+    if out.len() == limit && rank.to_u64() > out[limit - 1].key >> 56 { return }
+    let mtime = item_mtime(ix, o, item)
+    let age = if mtime >= now { 0 } else { (now - mtime) / DAY }
+    let old: u64 = if age < 30 { 0 } else if age < 365 { 1 } else { 2 }
+    let long = if name.len() < 0xFFFF { name.len() } else { 0xFFFF }
+    let key = (rank.to_u64() << 56) | (old << 48) | (long << 32) | item.to_u64()
+    if out.len() == limit {
+        if key >= out[limit - 1].key { return }
+        out.truncate(limit - 1)
+    }
+    let i = out.len()
+    out.push(Best { item, rank, key })
+    while i > 0 && out[i - 1].key > key {
+        out[i] = out[i - 1]
+        i -= 1
+    }
+    out[i] = Best { item, rank, key }
+}

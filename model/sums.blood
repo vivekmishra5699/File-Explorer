@@ -1,0 +1,163 @@
+/// Works out sums typed into quick search, such as `12*(3+4)` or `18% of 2,500`.
+namespace model
+
+priv struct Reader { text: Vec<u8>, at: u64 = 0, bad: bool = false, signs: u64 = 0, depth: u64 = 0 }
+
+priv fn Reader.peek(mut r: Reader) -> u8 {
+    while r.at < r.text.len() && r.text[r.at] == ' ' { r.at += 1 }
+    if r.at < r.text.len() { r.text[r.at] } else { 0 }
+}
+
+/// Moves past `word` when it comes next.
+priv fn Reader.takes(mut r: Reader, word: [u8]) -> bool {
+    let _ = r.peek()
+    if r.at + word.len() > r.text.len() || r.text[r.at..r.at + word.len()] != word { return false }
+    r.at += word.len()
+    true
+}
+
+/// `a + b - c`
+priv fn Reader.sum(mut r: Reader) -> f64 {
+    let v = r.product()
+    loop {
+        if r.takes(b"+") {
+            r.signs += 1
+            v = v + r.product()
+        } else if r.takes(b"-") {
+            r.signs += 1
+            v = v - r.product()
+        } else { return v }
+    }
+}
+
+/// `a * b / c`
+priv fn Reader.product(mut r: Reader) -> f64 {
+    let v = r.power()
+    loop {
+        if r.takes(b"*") || r.takes(b"x") || r.takes(b"of ") || r.takes(b"\xC3\x97") {
+            r.signs += 1
+            v = v * r.power()
+        } else if r.takes(b"/") || r.takes(b"\xC3\xB7") {
+            r.signs += 1
+            v = v / r.power()
+        } else { return v }
+    }
+}
+
+/// `a ^ b`, with whole numbers up to 1000 for `b`.
+priv fn Reader.power(mut r: Reader) -> f64 {
+    let v = r.value()
+    if !r.takes(b"^") { return v }
+    r.signs += 1
+    let n = r.power()
+    if n != n || n > 1000.0 || n < -1000.0 || n.to_i64().to_f64() != n {
+        r.bad = true
+        return 0.0
+    }
+    let times = n.to_i64()
+    let out: f64 = 1.0
+    for _ in 0..(if times < 0 { -times } else { times }) { out = out * v }
+    if times < 0 { 1.0 / out } else { out }
+}
+
+/// A number, something in brackets, or either with a sign, `sqrt` or `%`.
+priv fn Reader.value(mut r: Reader) -> f64 {
+    r.depth += 1
+    if r.depth > 200 { r.bad = true }
+    if r.bad { return 0.0 }
+    let v: f64 = 0.0
+    if r.takes(b"-") { return -r.value() }
+    if r.takes(b"+") { return r.value() }
+    if r.takes(b"sqrt") {
+        r.signs += 1
+        v = std.f64.sqrt(r.value())
+    } else if r.takes(b"(") {
+        v = r.sum()
+        if !r.takes(b")") && r.peek() != 0 { r.bad = true }
+    } else {
+        v = r.number()
+    }
+    while r.takes(b"%") {
+        r.signs += 1
+        v = v / 100.0
+    }
+    v
+}
+
+priv fn Reader.number(mut r: Reader) -> f64 {
+    let _ = r.peek()
+    let v: f64 = 0.0
+    let digits: u64 = 0
+    let part: f64 = 0.0
+    while r.at < r.text.len() {
+        let b = r.text[r.at]
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_f64()
+            digits += 1
+            if part == 0.0 { v = v * 10.0 + d } else {
+                v = v + d * part
+                part = part / 10.0
+            }
+        } else if b == '.' && part == 0.0 {
+            part = 0.1
+        } else if !(b == ',' && digits > 0 && part == 0.0) { break }
+        r.at += 1
+    }
+    if digits == 0 { r.bad = true }
+    v
+}
+
+/// The answer to a sum, or nothing when the text isn't one.
+pub fn work_out(text: str) -> Option<str> {
+    let low = index.fold_ascii(std.bytes.of_str(text.trim()))
+    // "=" at either end is what people type out of habit.
+    let from: u64 = if low.len() > 0 && low[0] == '=' { 1 } else { 0 }
+    let to = low.len()
+    if to > from && low[to - 1] == '=' { to -= 1 }
+    let r = Reader { text: low[from..to].to_vec() }
+    let v = r.sum()
+    if r.bad || r.signs == 0 || r.peek() != 0 || v != v || v > 1.0e300 || v < -1.0e300 { return .None }
+    .Some(number_text(v))
+}
+
+/// A number with at most ten digits after the point.
+priv fn number_text(v: f64) -> str {
+    let positive = if v < 0.0 { -v } else { v }
+    if positive >= 1.0e15 || positive > 0.0 && positive < 1.0e-6 { return "$v" }
+    let whole = positive.to_u64()
+    let rest = ((positive - whole.to_f64()) * 1.0e10 + 0.5).to_u64()
+    // Large numbers hold fewer digits after the point than that.
+    let digits: u64 = 10
+    let size = whole
+    while size >= 100_000 && digits > 0 {
+        size /= 10
+        digits -= 1
+        rest = (rest + 5) / 10
+    }
+    let scale: u64 = 1
+    for _ in 0..digits { scale *= 10 }
+    if rest >= scale {
+        whole += 1
+        rest = 0
+    }
+    let out = if v < 0.0 && (whole > 0 || rest > 0) { "-$whole" } else { "$whole" }
+    if rest == 0 { return out }
+    while rest % 10 == 0 {
+        rest /= 10
+        digits -= 1
+    }
+    let tail = "$rest"
+    out.push(".")
+    for _ in tail.len()..digits { out.push("0") }
+    out.push(tail)
+    out
+}
+
+/// Whether a text looks more like a date or a number with dashes than like a sum: `2024-12-31`.
+pub fn looks_like_date(text: str) -> bool {
+    let any = false
+    for b in std.bytes.of_str(text.trim()) {
+        if b == '-' || b == '/' { any = true } else if b < '0' || b > '9' { return false }
+    }
+    any
+}

@@ -1,0 +1,78 @@
+/// What was opened with quick search, so that it comes first the next time. The newest is first.
+namespace model
+
+pub const RECENT_FILE: u8 = 'f'
+pub const RECENT_FOLDER: u8 = 'd'
+pub const RECENT_PROGRAM: u8 = 'p'
+pub const RECENT_PAGE: u8 = 's'
+
+/// `target` is a path, a program's id or a settings page. `last` is in the unit of file times.
+pub struct Recent { kind: u8, target: Vec<u8>, name: Vec<u8>, uses: u64 = 1, last: u64 = 0 }
+
+const MOST_RECENT: u64 = 200
+const A_DAY: u64 = 864_000_000_000
+
+/// How many places something moves up for having been opened before.
+pub fn Recent.pull(r: Recent, now: u64) -> i64 {
+    let uses: u64 = if r.uses > 6 { 6 } else { r.uses }
+    let days = if r.last >= now { 0 } else { (now - r.last) / A_DAY }
+    uses.to_i64() * 2 + if days < 7 { 6 } else if days < 30 { 3 } else { 0 }
+}
+
+/// Notes that something was opened.
+pub fn remember(mut list: Vec<Recent>, kind: u8, target: [u8], name: [u8], now: u64) {
+    let uses: u64 = 1
+    let at: u64 = 0
+    while at < list.len() {
+        if list[at].kind == kind && same_path(list[at].target, target) {
+            uses = list[at].uses + 1
+            let _ = list.try_remove(at)
+        } else { at += 1 }
+    }
+    let _ = try list.insert(0, Recent { kind, target: target.to_vec(), name: name.to_vec(), uses, last: now })
+    list.truncate(MOST_RECENT)
+}
+
+/// One line for each, with tabs in between. No path or name has a tab in it.
+pub fn write_recents(list: Vec<Recent>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in list {
+        out.push(r.kind)
+        out.append_copy(bytes_of("\t${r.uses}\t${r.last}\t"))
+        for b in r.name { out.push(if b < 32 { 32 } else { b }) }
+        out.push('\t')
+        for b in r.target { out.push(if b < 32 { 32 } else { b }) }
+        out.push('\n')
+    }
+    out
+}
+
+/// Reads such lines and passes over those that make no sense.
+pub fn read_recents(data: [u8]) -> Vec<Recent> {
+    let out: Vec<Recent> = []
+    let parts: Vec<Vec<u8>> = []
+    let part: Vec<u8> = []
+    for b in data {
+        if b != '\t' && b != '\n' { part.push(b); continue }
+        parts.push(part.clone())
+        part.clear()
+        if b == '\t' { continue }
+        if parts.len() == 5 && parts[0].len() == 1 && parts[4].len() > 0 && out.len() < MOST_RECENT {
+            if whole_number(parts[1]) is .Some(uses) {
+                if whole_number(parts[2]) is .Some(last) { out.push(Recent { kind: parts[0][0], target: parts[4].clone(), name: parts[3].clone(), uses, last }) }
+            }
+        }
+        parts.clear()
+    }
+    out
+}
+
+priv fn whole_number(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 19 { return .None }
+    let n: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}

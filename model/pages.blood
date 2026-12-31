@@ -1,0 +1,79 @@
+/// The pages of Windows' settings that people look for by name.
+namespace model
+
+/// `words` are other names for what is on the page.
+pub struct Page { name: str, address: str, words: str }
+
+pub const PAGES: [Page; 40] = [
+    Page { name: "Display", address: "ms-settings:display", words: "screen resolution brightness scale monitor" }
+    Page { name: "Night light", address: "ms-settings:nightlight", words: "blue light" }
+    Page { name: "Sound", address: "ms-settings:sound", words: "volume audio speaker microphone" }
+    Page { name: "Notifications", address: "ms-settings:notifications", words: "alerts" }
+    Page { name: "Focus assist", address: "ms-settings:quiethours", words: "do not disturb" }
+    Page { name: "Power and sleep", address: "ms-settings:powersleep", words: "battery screen off" }
+    Page { name: "Storage", address: "ms-settings:storagesense", words: "disk space cleanup" }
+    Page { name: "Clipboard", address: "ms-settings:clipboard", words: "copy history" }
+    Page { name: "About this PC", address: "ms-settings:about", words: "system memory processor version" }
+    Page { name: "Bluetooth and devices", address: "ms-settings:bluetooth", words: "headphones" }
+    Page { name: "Printers and scanners", address: "ms-settings:printers", words: "" }
+    Page { name: "Mouse", address: "ms-settings:mousetouchpad", words: "pointer cursor" }
+    Page { name: "Typing", address: "ms-settings:typing", words: "keyboard spelling" }
+    Page { name: "Network status", address: "ms-settings:network", words: "internet connection" }
+    Page { name: "Wi-Fi", address: "ms-settings:network-wifi", words: "wifi wireless internet" }
+    Page { name: "Ethernet", address: "ms-settings:network-ethernet", words: "internet lan" }
+    Page { name: "VPN", address: "ms-settings:network-vpn", words: "" }
+    Page { name: "Mobile hotspot", address: "ms-settings:network-mobilehotspot", words: "share internet" }
+    Page { name: "Proxy", address: "ms-settings:network-proxy", words: "" }
+    Page { name: "Background", address: "ms-settings:personalization-background", words: "wallpaper desktop picture" }
+    Page { name: "Colors", address: "ms-settings:colors", words: "dark mode light mode accent" }
+    Page { name: "Themes", address: "ms-settings:themes", words: "" }
+    Page { name: "Lock screen", address: "ms-settings:lockscreen", words: "" }
+    Page { name: "Taskbar", address: "ms-settings:taskbar", words: "" }
+    Page { name: "Start menu", address: "ms-settings:personalization-start", words: "" }
+    Page { name: "Fonts", address: "ms-settings:fonts", words: "" }
+    Page { name: "Apps and features", address: "ms-settings:appsfeatures", words: "uninstall remove program" }
+    Page { name: "Default apps", address: "ms-settings:defaultapps", words: "open with browser" }
+    Page { name: "Startup apps", address: "ms-settings:startupapps", words: "autostart" }
+    Page { name: "Your account", address: "ms-settings:yourinfo", words: "user picture" }
+    Page { name: "Sign-in options", address: "ms-settings:signinoptions", words: "password pin login" }
+    Page { name: "Date and time", address: "ms-settings:dateandtime", words: "clock time zone" }
+    Page { name: "Region", address: "ms-settings:regionformatting", words: "country format" }
+    Page { name: "Language", address: "ms-settings:regionlanguage", words: "keyboard input" }
+    Page { name: "Windows Update", address: "ms-settings:windowsupdate", words: "" }
+    Page { name: "Windows Security", address: "ms-settings:windowsdefender", words: "antivirus defender firewall" }
+    Page { name: "Backup", address: "ms-settings:backup", words: "" }
+    Page { name: "Recovery", address: "ms-settings:recovery", words: "reset this pc" }
+    Page { name: "Troubleshoot", address: "ms-settings:troubleshoot", words: "problem fix" }
+    Page { name: "Privacy", address: "ms-settings:privacy", words: "camera permission" }
+]
+
+/// How well a name that isn't a file's fits: like `index.fit_level`, and 2 when the letters start
+/// its words, as `vsc` does for "Visual Studio Code". Nothing when it doesn't fit at all.
+pub fn name_level(q: index.Query, name: [u8]) -> Option<u32> {
+    if q.fits(name) { return .Some(index.fit_level(q, name)) }
+    if q.terms.len() == 1 && q.whole.len() > 1 && initials(name).view_of().len() >= q.whole.len() {
+        let first = initials(name)
+        if first.view_of()[0..q.whole.len()] == q.whole.view_of() { return .Some(2) }
+    }
+    .None
+}
+
+/// The first letters of the words in a name, in lower case.
+priv fn initials(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let before: u8 = ' '
+    for b in name {
+        if (before == ' ' || before == '-') && b != ' ' && b != '-' { out.push(index.fold_byte(b)) }
+        before = b
+    }
+    out
+}
+
+/// The same for a settings page, which can be found by its other words too.
+pub fn Page.level(p: Page, q: index.Query) -> Option<u32> {
+    let own = name_level(q, std.bytes.of_str(p.name))
+    if own is .Some(n) { if n < 4 { return own } }
+    let words = std.bytes.of_str(p.words)
+    if q.whole.len() > 2 && q.fits(words) && index.fit_level(q, words) < 4 { return .Some(3) }
+    .None
+}
