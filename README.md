@@ -28,7 +28,7 @@ on two drives. Search times run from the key press until the results are drawn.
 | Key press to results drawn, 95% of key presses | under 16 ms | 15 ms |
 | Key press to results drawn, middle value | | 9 ms |
 | Start to the first folder on screen | under 0.5 s | 0.3 s |
-| New or renamed file can be found | under 1 s | 0.3 s |
+| New or renamed file can be found | under 1 s | 0.2 to 0.4 s |
 | Memory used by the index | under 250 MB | 165 MB for the whole program |
 | First index of both drives | under 15 s | **99 s, missed** |
 
