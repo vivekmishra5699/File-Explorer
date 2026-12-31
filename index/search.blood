@@ -376,6 +376,121 @@ pub fn Scope.of(ix: Index, o: Overlay, folder: Up) -> Scope {
     Scope { inside: [s == INSIDE for s in state], root }
 }
 
+/// Whether applying `b` can change what `q` finds or how it reads: a file in it has a matching name
+/// now or had one before. Ask before applying the batch.
+pub fn Query.touched_by(q: Query, ix: Index, o: Overlay, b: Batch) -> bool {
+    for c in b.changes {
+        for n in c.names { if q.fits(fold_name(n.name)) { return true } }
+        for e in ix.entries_of(b.volume, c.record) {
+            if !is_dead(o.dead, e.to_u64()) && q.fits(fold_name(ix.name(e.to_u64()))) { return true }
+        }
+        if o.files.get_view(file_key(b.volume, c.record)) is .Some(places) {
+            for p in places { if o.extras[p.to_u64()].alive && q.fits(o.extras[p.to_u64()].folded) { return true } }
+        }
+    }
+    false
+}
+
+/// Whether a batch adds, moves or removes folders, so that a `Scope` has to be worked out again.
+pub fn moves_folders(ix: Index, o: Overlay, b: Batch) -> bool {
+    for c in b.changes {
+        if c.names.len() > 0 && (c.attrs & ATTR_DIRECTORY) == 0 { continue }
+        let now = item_of_file(ix, o, b.volume, c.record)
+        if now is .Folder(item) {
+            if !item_is_folder(ix, o, item) { continue }
+            // Changes inside a folder touch its time only: the name and place stay.
+            if c.names.len() == 1 && c.names[0].name == item_name(ix, o, item) && parent_record(ix, o, item) == .Some(c.names[0].parent) { continue }
+            return true
+        }
+        if c.names.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn parent_record(ix: Index, o: Overlay, item: u32) -> Option<u32> {
+    if item >= ix.count { return .Some(o.extras[item.to_u64() - ix.count].parent) }
+    match item_parent(ix, o, item) {
+        .Root(_) => .Some(ROOT_RECORD)
+        .Folder(f) => .Some(if f < ix.count { ix.record(f.to_u64()) } else { o.extras[f.to_u64() - ix.count].record })
+        .Lost => .None
+    }
+}
+
+/// The item that stands for the same file now, after changes.
+pub fn item_now(ix: Index, o: Overlay, item: u32) -> Option<u32> {
+    if item < ix.count && !is_dead(o.dead, item.to_u64()) { return .Some(item) }
+    if item >= ix.count && !o.extras[item.to_u64() - ix.count].alive { return .None }
+    if item >= ix.count { return .Some(item) }
+    if now_at(ix, o, item) is .Folder(i) { .Some(i) } else { .None }
+}
+
+/// What results can be put in order of.
+@derive(Copy, Eq)
+pub enum Rank { Name, Place, Modified, Type, Size }
+
+@derive(Copy, Ord, Eq)
+priv struct Ranked { group: u32, item: u32, key: u64, then: u64 }
+
+/// Puts results in order, folders first. Each result gets one number to compare, so names are
+/// never compared one by one.
+pub fn rank(ix: Index, o: Overlay, found: Vec<u32>, by: Rank, down: bool) -> Vec<u32> {
+    let places: Map<u32, u64> = if by == .Place { place_ranks(ix, o, found) } else { Map.new() }
+    let keyed: Vec<Ranked> = Vec.with_capacity(found.len())
+    for item in found {
+        let at = name_rank(ix, o, item)
+        let key: u64 = match by {
+            .Name => at
+            .Place => places.lookup(place_key(item_parent(ix, o, item))) ?? 0
+            .Modified => item_mtime(ix, o, item)
+            .Size => item_size(ix, o, item)
+            .Type => type_rank(item_name(ix, o, item))
+        }
+        keyed.push(Ranked { group: if item_is_folder(ix, o, item) { 0 } else { 1 }, item, key: if down { ~key } else { key }, then: at })
+    }
+    keyed.sort_unstable_by { a, b =>
+        if a.group != b.group { a.group.cmp(b.group) } else if a.key != b.key { a.key.cmp(b.key) } else { a.then.cmp(b.then) }
+    }
+    [k.item for k in keyed]
+}
+
+/// Where a name comes among all names. Entries are stored in that order already.
+priv fn name_rank(ix: Index, o: Overlay, item: u32) -> u64 {
+    if item < ix.count { return item.to_u64() * 2 + 1 }
+    ix.bound(fold_ascii(item_name(ix, o, item)), false) * 2
+}
+
+/// The first eight letters of the extension.
+priv fn type_rank(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name[i] == '.' { return sort_key(fold_ascii(name[i + 1..name.len()])) }
+    }
+    0
+}
+
+priv fn place_key(up: Up) -> u32 {
+    match up {
+        .Root(v) => ROOT_PARENT + v
+        .Folder(f) => f
+        .Lost => NO_ITEM
+    }
+}
+
+/// Numbers the folders the results are in, in path order.
+priv fn place_ranks(ix: Index, o: Overlay, found: Vec<u32>) -> Map<u32, u64> {
+    let seen: Set<u32> = Set.new()
+    let folders: Vec<(Vec<u8>, u32)> = []
+    for item in found {
+        let key = place_key(item_parent(ix, o, item))
+        if seen.insert(key) { folders.push((item_folder_path(ix, o, item), key)) }
+    }
+    folders.sort_by { a, b => cmp_folded(a.0, b.0) }
+    let out: Map<u32, u64> = Map.new()
+    for i in 0..folders.len() { out.insert(folders[i].1, i) }
+    out
+}
+
 /// Where a folder is recorded now. A snapshot entry that was renamed or moved lives on in an extra.
 priv fn now_at(ix: Index, o: Overlay, item: u32) -> Up {
     if item < ix.count && is_dead(o.dead, item.to_u64()) {

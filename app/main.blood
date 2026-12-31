@@ -1,9 +1,12 @@
-/// `fx [FOLDER]` opens the explorer window at a folder.
+/// `fx [FOLDER]` opens the explorer window at a folder. `--index FOLDER` uses another index than the
+/// installed one.
 namespace app
 
+const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
+
 /// The start of the window's life, in order: controls, tree, first folder, then messages.
-pub fn main() needs { std.sys.Env } {
-    let args = std.os.args()
+pub fn main() needs { std.sys.Env, std.sys.Fs } {
+    let options = read_options(std.os.args())
     provide { std.Unsafe, Ui, Sys, winapi.Kernel, std.tasks.PoolTasks } {
         let _ = Sys.ole_start(0)
         modern_controls()
@@ -12,15 +15,31 @@ pub fn main() needs { std.sys.Env } {
             map: share_map(std.ReadMap.empty())
         }
         let state = make_window(mut f)
-        let a = App { f, state }
+        let a = App { f, state, names: Names.in_folder(options.index) }
         read_settings(mut a)
         use_icons(a)
-        let first: Vec<u8> = if args.len() > 0 { model.clean(model.bytes_of(args[0])) } else { [] }
         let _ = Ui.place(f.top, 0, 0, 0, f.px(1100), f.px(680), 0x16)
         a.fill_tree()
-        a.open_tab(first, true)
+        a.open_tab(options.folder, true)
         run(mut a)
     }
+}
+
+priv struct Options { folder: Vec<u8> = [], index: str = INDEX_FOLDER }
+
+priv fn read_options(args: Vec<str>) -> Options {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--index" && i + 1 < args.len() {
+            i += 1
+            o.index = args[i].clone()
+        } else {
+            o.folder = model.clean(model.bytes_of(args[i]))
+        }
+        i += 1
+    }
+    o
 }
 
 /// Puts the mapped index where the window callback can reach it.
@@ -66,7 +85,7 @@ priv fn use_icons(a: App) needs { Ui, Sys } {
 }
 
 /// Runs the workers and the window until it is closed.
-priv fn run(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+priv fn run(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
     let desk = Desk { hwnd: a.f.top }
     let folders: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let trees: std.sync.Channel<Job> = std.sync.Channel.new(0)
@@ -90,6 +109,7 @@ priv fn run(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
                 }
             }
             a.catch_up()
+            a.follow_names()
             a.settle()
             let errands = a.errands.clone()
             a.errands.clear()
@@ -120,7 +140,7 @@ priv fn run(mut a: App) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
 
 /// Waits for something to happen and hands one message to the window. Returns false when the
 /// window is gone.
-priv fn pump(mut a: App) -> bool needs { Ui, Sys } {
+priv fn pump(mut a: App) -> bool needs { Ui, Sys, std.tasks.Tasks } {
     if a.errands.len() > 0 { return true }
     let handles: Vec<u64> = if a.watch != 0 && a.stale_since == 0 { [a.watch] } else { [] }
     // QS_ALLINPUT, MWMO_INPUTAVAILABLE

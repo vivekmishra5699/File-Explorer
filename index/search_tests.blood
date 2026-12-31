@@ -319,3 +319,68 @@ test "only a stricter query narrows" {
     assert !q.narrows(Query.parse(""))
     assert !Query.parse("re?ort").narrows(Query.parse("report"))
 }
+
+priv fn ranked(ix: Index, o: Overlay, hits: Vec<u32>, by: Rank, down: bool) -> str {
+    let out = ""
+    for item in rank(ix, o, hits, by, down) { out.push("${std.text.from_utf8_lossy(item_name(ix, o, item))}|") }
+    out
+}
+
+test "results can be ordered by any column, folders first" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let work = c.add(5, "a work", true)
+        let old = c.add(work, "a old.txt", false)
+        c.add(5, "a big.zip", false)
+        c.add(work, "a zoo", true)
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        o.apply(ix, Batch { volume: 0, next_usn: 1, changes: [
+            Change { record: 900, attrs: 0x20, size: 5, mtime: 1, names: [ChangeName { parent: old - 1, name: b"a new.txt" }] }
+        ] })
+        let hits = search(ix, o, Query.parse("a"), .None)
+        assert ranked(ix, o, hits, .Name, false) == "a work|a zoo|a big.zip|a new.txt|a old.txt|"
+        assert ranked(ix, o, hits, .Name, true) == "a zoo|a work|a old.txt|a new.txt|a big.zip|"
+        assert ranked(ix, o, hits, .Size, false) == "a work|a zoo|a new.txt|a old.txt|a big.zip|"
+        assert ranked(ix, o, hits, .Modified, true) == "a zoo|a work|a big.zip|a old.txt|a new.txt|"
+        assert ranked(ix, o, hits, .Type, false) == "a work|a zoo|a new.txt|a old.txt|a big.zip|"
+        assert ranked(ix, o, hits, .Place, false) == "a work|a zoo|a big.zip|a new.txt|a old.txt|"
+    }
+}
+
+/// A batch that says one file has one name.
+priv fn one(record: u32, attrs: u32, parent: u32, name: str) -> Batch {
+    Batch { volume: 0, next_usn: 1, changes: [Change { record, attrs, names: [ChangeName { parent, name: std.bytes.of_str(name) }] }] }
+}
+
+test "only changes that matter disturb a search" {
+    provide { std.tasks.PoolTasks } {
+        let c = Disk.new()
+        let docs = c.add(5, "docs", true)
+        let note = c.add(docs, "note.txt", false)
+        let data = snapshot_of([c.scan('C')])
+        let ix = Index.open(data)?
+        let o = Overlay.new(ix.count)
+        let gone = Batch { volume: 0, next_usn: 1, changes: [Change { record: note, names: [] }] }
+        let q = Query.parse("note")
+        assert q.touched_by(ix, o, one(700, 0x20, docs, "NOTE 2.txt"))
+        assert !q.touched_by(ix, o, one(700, 0x20, docs, "other.txt"))
+        assert q.touched_by(ix, o, one(note, 0x20, docs, "renamed.txt"))
+        assert q.touched_by(ix, o, gone)
+        // A folder whose date changed is where it was.
+        assert !moves_folders(ix, o, one(docs, ATTR_DIRECTORY, 5, "docs"))
+        assert moves_folders(ix, o, one(docs, ATTR_DIRECTORY, 5, "papers"))
+        assert moves_folders(ix, o, one(701, ATTR_DIRECTORY, docs, "inner"))
+        assert !moves_folders(ix, o, one(note, 0x20, 5, "note.txt")) && !moves_folders(ix, o, gone)
+
+        let item = ix.entries_of(0, note)[0]
+        assert item_now(ix, o, item) == .Some(item)
+        o.apply(ix, one(note, 0x20, docs, "renamed.txt"))
+        assert item_now(ix, o, item) == .Some(ix.count.to_u32())
+        assert q.touched_by(ix, o, gone) == false
+        assert Query.parse("renamed").touched_by(ix, o, gone)
+        o.apply(ix, gone)
+        assert item_now(ix, o, item) is .None
+    }
+}

@@ -8,11 +8,14 @@ pub enum Step { Go, Back, Forward, Stay }
 /// A folder being read.
 pub struct Going { serial: u64, tab: u64, path: Vec<u8>, step: Step, select: Vec<u8>, asked_at: u64 }
 
+/// Somewhere a tab has been: a folder, and the search that was on screen in it.
+pub struct Stop { path: Vec<u8>, query: str = "", scope: i64 = 0 }
+
 pub struct Tab {
     id: u64
     path: Vec<u8> = []
-    back: Vec<Vec<u8>> = []
-    forward: Vec<Vec<u8>> = []
+    back: Vec<Stop> = []
+    forward: Vec<Stop> = []
     order: model.Order = model.Order {}
     /// The rows, while another tab is in front. The front tab's rows are in the `View`.
     listing: model.Listing
@@ -55,6 +58,7 @@ pub struct App {
     widths: Vec<Vec<i32>> = [[340, 135, 170, 95], [260, 150, 100, 110], [300, 400, 135, 150, 95]]
     dragging: bool = false
     last_focus: u64 = 0
+    names: Names
 }
 
 const MS: u64 = 1_000_000
@@ -197,7 +201,7 @@ pub fn App.recount(mut a: App, layout: Layout) needs { Ui, Sys } {
 }
 
 /// Shows the folder rows in the view, with `select` selected and the list scrolled to `scroll`.
-priv fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64) needs { Ui, Sys } {
+pub fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64) needs { Ui, Sys } {
     a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
     let drives = std.hot.with_box_mut<View, bool>(a.f.view) { mut v =>
         v.searching = false
@@ -261,6 +265,10 @@ priv fn App.selected_names(a: App) -> Vec<Vec<u8>> needs { Ui } {
 pub fn App.show_status(a: App) needs { Ui, Sys } {
     let total = a.row_count()
     let picked = Ui.send(a.f.list, LVM_GETSELECTEDCOUNT, 0, 0).to_u64()
+    if picked == 0 && a.searching() {
+        a.show_found(total)
+        return
+    }
     let text = "  ${count_text(total)} ${if total == 1 { "item" } else { "items" }}"
     if picked > 0 {
         text.push("     ${count_text(picked)} selected")
@@ -299,7 +307,7 @@ pub fn App.go(mut a: App, path: [u8], step: Step, select: [u8]) needs { Ui } {
 pub fn App.go_back(mut a: App) needs { Ui } {
     let t = a.tabs[a.now].back.len()
     if t == 0 { return }
-    let to = a.tabs[a.now].back[t - 1].clone()
+    let to = a.tabs[a.now].back[t - 1].path.clone()
     let from = a.tabs[a.now].path.clone()
     a.go(to, .Back, came_from(from, to))
 }
@@ -307,7 +315,7 @@ pub fn App.go_back(mut a: App) needs { Ui } {
 pub fn App.go_forward(mut a: App) needs { Ui } {
     let t = a.tabs[a.now].forward.len()
     if t == 0 { return }
-    let to = a.tabs[a.now].forward[t - 1].clone()
+    let to = a.tabs[a.now].forward[t - 1].path.clone()
     a.go(to, .Forward, [])
 }
 
@@ -363,20 +371,23 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     let select: Vec<Vec<u8>> = []
     let scroll: i64 = 0
     let front = t == a.now
+    let here = a.stop_here(t)
+    // The search to come back to, for Back and Forward.
+    let then = Stop { path: [] }
     match g.step {
         .Go => {
-            if !model.same_path(a.tabs[t].path, g.path) {
-                a.tabs[t].back.push(a.tabs[t].path.clone())
+            if !model.same_path(here.path, g.path) || !here.query.is_empty() {
+                a.tabs[t].back.push(move here)
                 a.tabs[t].forward.clear()
             }
         }
         .Back => {
-            a.tabs[t].forward.push(a.tabs[t].path.clone())
-            let _ = a.tabs[t].back.try_pop()
+            a.tabs[t].forward.push(move here)
+            if a.tabs[t].back.try_pop() is .Some(s) { then = s.clone() }
         }
         .Forward => {
-            a.tabs[t].back.push(a.tabs[t].path.clone())
-            let _ = a.tabs[t].forward.try_pop()
+            a.tabs[t].back.push(move here)
+            if a.tabs[t].forward.try_pop() is .Some(s) { then = s.clone() }
         }
         .Stay => {
             select = if front && a.tabs[t].selected.len() == 0 { a.selected_names() } else { a.tabs[t].selected.clone() }
@@ -392,6 +403,10 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     if !front {
         if watch != 0 { let _ = Ui.close_change(watch) }
         a.tabs[t].listing = move listing
+        if g.step != .Stay {
+            a.tabs[t].query = then.query.clone()
+            a.tabs[t].scope = then.scope
+        }
         a.show_tabs()
         return
     }
@@ -403,9 +418,25 @@ priv fn App.arrive(mut a: App, serial: u64, move listing: model.Listing, error: 
     v.listing = move listing
     let searching = v.searching
     a.put_view(move v)
-    if g.step != .Stay { a.clear_search() }
     if g.step != .Stay || !searching { a.show_listing(select, scroll) }
-    if g.step != .Stay { a.show_place() }
+    if g.step != .Stay {
+        a.show_place()
+        a.restore_search(then.query, then.scope)
+    }
+}
+
+/// Where a tab is now, for its history.
+priv fn App.stop_here(a: App, t: u64) -> Stop needs { Ui } {
+    let path = a.tabs[t].path.clone()
+    if t != a.now { return Stop { path, query: a.tabs[t].query.clone(), scope: a.tabs[t].scope } }
+    if !a.searching() { return Stop { path } }
+    Stop { path, query: a.text_in(a.f.search), scope: Ui.send(a.f.scope, CB_GETCURSEL, 0, 0) }
+}
+
+/// Puts a search in the box. The box tells the window, which runs it.
+priv fn App.restore_search(a: App, query: str, scope: i64) needs { Ui } {
+    if !query.is_empty() { let _ = Ui.send(a.f.scope, CB_SETCURSEL, scope.to_u64(), 0) }
+    if a.text_in(a.f.search) != query { let _ = Ui.set_text(a.f.search, winapi.wide(query)) }
 }
 
 /// Everything around the list that says where we are.
@@ -710,7 +741,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
 // ---- events ----
 
 /// Handles everything the callback noted down, and sends off the looks the list wanted.
-pub fn App.settle(mut a: App) needs { Ui, Sys } {
+pub fn App.settle(mut a: App) needs { Ui, Sys, std.tasks.Tasks } {
     loop {
         let events = std.hot.with_box_mut<Inbox, Vec<Event>>(a.f.inbox) { mut box =>
             let out = box.events.clone()
@@ -734,7 +765,7 @@ pub fn App.settle(mut a: App) needs { Ui, Sys } {
     for w in wanted { a.errands.push(Errand { lane: .Looks, job: .Look(w.clone()) }) }
 }
 
-priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys } {
+priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys, std.tasks.Tasks } {
     match e.what {
         .Tool => match e.a {
             TOOL_BACK => a.go_back()
@@ -771,7 +802,8 @@ priv fn App.handle(mut a: App, e: Event) needs { Ui, Sys } {
         .Activated => {
             if e.a == 0 { a.last_focus = Ui.focus() } else if a.last_focus != 0 { let _ = Ui.set_focus(a.last_focus) }
         }
-        .SearchTyped | .ScopePicked | .Renamed | .MenuWanted => {}
+        .SearchTyped | .ScopePicked => a.run_search(false)
+        .Renamed | .MenuWanted => {}
     }
 }
 
@@ -804,25 +836,22 @@ priv fn App.drag_split(mut a: App, message: u32, x: i32) needs { Ui } {
     }
 }
 
-priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys } {
+priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys, std.tasks.Tasks } {
     let columns = std.hot.with_box<View, Vec<model.Column>>(a.f.view) { v => v.columns.clone() }
     if at >= columns.len() { return }
     let column = columns[at]
     let old = a.tabs[a.now].order
     let order = model.Order { column, down: column is .Modified | .Size }
     if old.column == column { order.down = !old.down }
-    if a.layout == .Some(.Found) { return }
+    if a.searching() {
+        a.sort_found(column)
+        return
+    }
     a.tabs[a.now].order = order
     let selected = a.selected_names()
     std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.listing.sort(order) }
     a.show_listing(selected, 0)
 }
-
-// ---- search, for later ----
-
-priv fn App.clear_search(mut a: App) needs { Ui } {}
-
-priv fn App.restore_search(mut a: App, query: str, scope: i64) needs { Ui } {}
 
 // ---- keys and the mouse, before the controls see them ----
 
@@ -976,6 +1005,7 @@ priv fn App.patience_ms(a: App) -> u64 { 80 + a.read_ms * 5 }
 
 /// How long the main loop may sleep.
 pub fn App.sleep_ms(a: App) -> u32 {
-    if a.stale_since != 0 { return 40 }
-    0xFFFF_FFFF
+    let ms = a.names.sleep_ms()
+    if a.stale_since != 0 && ms > 40 { ms = 40 }
+    ms.to_u32()
 }

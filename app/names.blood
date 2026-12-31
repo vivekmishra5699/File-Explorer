@@ -1,0 +1,278 @@
+/// The index as the window uses it: opening it, following its log, and searching it on every key.
+namespace app
+
+/// What is known about the index and the search on screen. The index itself is in the `map` box
+/// and its changes are in the `View`.
+pub struct Names {
+    folder: str
+    generation: u64 = 0
+    /// The open log, and how far it has been read.
+    log: u64 = 0
+    log_at: u64 = 0
+    /// When to look at the log, and for a newer index, again.
+    next_look: u64 = 0
+    next_check: u64 = 0
+    /// Goes up when folders come, go or move, which makes a worked-out scope wrong.
+    folders_version: u64 = 0
+    scope: Option<Inside> = .None
+    asked: Option<Asked> = .None
+    order: Option<Ordered> = .None
+    /// The search on screen may be out of date, and is run again at `next_rerun`.
+    disturbed: bool = false
+    next_rerun: u64 = 0
+    search_us: u64 = 0
+}
+
+/// A folder searches are kept inside of.
+pub struct Inside { path: Vec<u8>, version: u64, scope: index.Scope }
+
+/// The last search, to narrow its results when a letter is added.
+pub struct Asked { query: index.Query, inside: Vec<u8>, version: u64 }
+
+@derive(Copy)
+pub struct Ordered { by: index.Rank, down: bool }
+
+pub const SCOPE_ALL: i64 = 0
+pub const SCOPE_FOLDER: i64 = 1
+pub const SCOPE_INSIDE_FILES: i64 = 2
+
+const LOOK_EVERY: u64 = 200 * MS
+const CHECK_EVERY: u64 = 3000 * MS
+/// Most of a log to take in at once, so the window never waits long for it.
+const LOG_STEP: u64 = 2 * 1024 * 1024
+
+pub fn Names.in_folder(move folder: str) -> Names { Names { folder } }
+
+pub fn Names.ready(n: Names) -> bool { n.generation != 0 }
+
+/// Opens the newest index when it isn't open yet. Returns whether it opened one.
+pub fn App.open_names(mut a: App) -> bool needs { Sys, winapi.Kernel, std.sys.Fs } {
+    let current = match try winapi.read_file(index.current_file(a.names.folder), 64) { .Ok(d) => d.clone(), .Err(_) => return false }
+    let .Some(generation) = index.read_current(current) else { return false }
+    if generation == a.names.generation { return false }
+    let path = index.snapshot_file(a.names.folder, generation)
+    let log = match try winapi.open_file(index.log_file(a.names.folder, generation), winapi.GENERIC_READ, winapi.SHARE_ALL, winapi.OPEN_EXISTING, 0) {
+        .Ok(h) => h
+        .Err(_) => return false
+    }
+    let map = match move try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) {
+        .Ok(m) => move m
+        .Err(_) => {
+            let _ = winapi.Kernel.close(log)
+            return false
+        }
+    }
+    let count: u64 = 0
+    match try index.Index.open(map.view_of()) {
+        .Ok(ix) => count = ix.count
+        .Err(_) => {}
+    }
+    if count == 0 {
+        let _ = try std.ReadMap.close(move map)
+        let _ = winapi.Kernel.close(log)
+        return false
+    }
+    let old = std.hot.box_take<std.ReadMap>(a.f.map)
+    std.hot.box_put<std.ReadMap>(a.f.map, move map)
+    let _ = try std.ReadMap.close(move old)
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.overlay = index.Overlay.new(count) }
+    if a.names.log != 0 { let _ = winapi.Kernel.close(a.names.log) }
+    a.names.log = log
+    a.names.log_at = index.LOG_HEADER
+    a.names.generation = generation
+    a.names.folders_version += 1
+    a.names.asked = .None
+    a.names.scope = .None
+    a.errands.push(Errand { lane: .Trees, job: .Warm { path } })
+    true
+}
+
+/// Takes in what the indexer added to its log. Returns whether there is more to take in.
+priv fn App.read_log(mut a: App) -> bool needs { Sys, winapi.Kernel } {
+    let size: u64 = 0
+    if a.names.log == 0 || winapi.Kernel.file_size(a.names.log, mut size) == 0 || size <= a.names.log_at { return false }
+    let left = size - a.names.log_at
+    let data: Vec<u8> = Vec.filled(if left > LOG_STEP { LOG_STEP } else { left }, 0)
+    let got = (try winapi.read_at(a.names.log, a.names.log_at, mut data)).ok() ?? 0
+    data.truncate(got)
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let at: u64 = 0
+    match try index.Index.open(m.view_of()) {
+        .Err(_) => {}
+        .Ok(ix) => {
+            while index.decode_batch(data, at) is .Some(framed) {
+                if index.moves_folders(ix, v.overlay, framed.batch) { a.names.folders_version += 1 }
+                if v.searching && !a.names.disturbed {
+                    if a.names.asked is .Some(asked) { a.names.disturbed = asked.query.touched_by(ix, v.overlay, framed.batch) }
+                }
+                v.overlay.apply(ix, framed.batch)
+                at = framed.next
+            }
+        }
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    a.names.log_at += at
+    // A batch larger than one step can't be decoded in parts, so the next read takes all of it.
+    at > 0 && left > at
+}
+
+/// Keeps the index current. Called whenever the main loop wakes up.
+pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    if now >= a.names.next_check {
+        a.names.next_check = now + CHECK_EVERY
+        if a.open_names() {
+            a.names.next_look = 0
+            // The results on screen are numbers in the old index.
+            if a.searching() { a.run_search(false) }
+        }
+    }
+    if a.names.ready() && now >= a.names.next_look {
+        let more = a.read_log()
+        a.names.next_look = if more { 0 } else { now + LOOK_EVERY }
+    }
+    if a.names.disturbed && now >= a.names.next_rerun && a.searching() {
+        a.names.disturbed = false
+        a.run_search(true)
+        a.names.next_rerun = std.perf.now_ns() + a.names.search_us * 1000 * 10
+    }
+}
+
+pub fn App.searching(a: App) -> bool { std.hot.with_box<View, bool>(a.f.view) { v => v.searching } }
+
+/// How long until `follow_names` has something to do.
+pub fn Names.sleep_ms(n: Names) -> u64 {
+    let next = if n.ready() { n.next_look } else { n.next_check }
+    let now = std.perf.now_ns()
+    if next <= now { 0 } else { (next - now) / MS + 1 }
+}
+
+/// Runs the search in the box. `again` keeps the selection and place, for results that changed by
+/// themselves.
+pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, std.tasks.Tasks } {
+    let text = a.text_in(a.f.search)
+    let query = index.Query.parse(text)
+    if query.is_empty() {
+        a.leave_search()
+        return
+    }
+    if !a.names.ready() {
+        a.say("  The index isn't ready yet. It is made by the Fast Explorer indexer.")
+        return
+    }
+    let begun = std.perf.now_ns()
+    let path: Vec<u8> = if Ui.send(a.f.scope, CB_GETCURSEL, 0, 0) == SCOPE_FOLDER { a.tabs[a.now].path.clone() } else { [] }
+    let keep = if again { a.selected_items() } else { [] }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let before = v.found.len()
+    let same = false
+    match try index.Index.open(m.view_of()) {
+        .Err(_) => {}
+        .Ok(ix) => {
+            let known = path.len() == 0
+            if !known {
+                if a.names.scope is .Some(s) { known = s.version == a.names.folders_version && model.same_path(s.path, path) }
+            }
+            if !known {
+                let scope = index.Scope.of(ix, v.overlay, index.find_path(ix, v.overlay, path))
+                a.names.scope = .Some(Inside { path: path.clone(), version: a.names.folders_version, scope: move scope })
+            }
+            let narrow = false
+            if a.names.asked is .Some(asked) {
+                narrow = v.searching && asked.version == v.overlay.version && model.same_path(asked.inside, path) && query.narrows(asked.query)
+            }
+            let scope: Option<index.Scope> = .None
+            if path.len() > 0 { if a.names.scope is .Some(s) { scope = .Some(s.scope.clone()) } }
+            let hits = if narrow && before < ix.count / 4 { index.search_within(ix, v.overlay, query, scope, v.found) } else { index.search(ix, v.overlay, query, scope) }
+            if a.names.order is .Some(o) { hits = index.rank(ix, v.overlay, hits, o.by, o.down) }
+            same = again && hits == v.found
+            v.found = move hits
+            v.searching = true
+            a.names.asked = .Some(Asked { query: query.clone(), inside: path.clone(), version: v.overlay.version })
+        }
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    a.names.search_us = (std.perf.now_ns() - begun) / 1000
+
+    if again {
+        if !same {
+            a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+            a.recount(.Found)
+            a.select_items(keep)
+        } else {
+            let _ = Ui.invalidate(a.f.list, 0, 0)
+        }
+    } else {
+        a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+        a.recount(.Found)
+        a.show_order(.None)
+        if a.names.order is .Some(o) { a.show_order(.Some(model.Order { column: column_of(o.by), down: o.down })) }
+        let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, 0, 0)
+    }
+    a.show_status()
+    let _ = Ui.update(a.f.list)
+}
+
+pub fn App.show_found(a: App, count: u64) needs { Ui, Sys } {
+    let tenths = (a.names.search_us + 50) / 100
+    a.say("  ${count_text(count)} ${if count == 1 { "result" } else { "results" }} in ${tenths / 10}.${tenths % 10} ms")
+}
+
+/// The items selected among the results.
+priv fn App.selected_items(a: App) -> Vec<u32> needs { Ui } {
+    let rows = a.selected_rows(500)
+    std.hot.with_box<View, Vec<u32>>(a.f.view) { v =>
+        let out: Vec<u32> = []
+        if v.searching { for r in rows { if r < v.found.len() { out.push(v.found[r]) } } }
+        out
+    }
+}
+
+/// Selects the same files again, even when a change gave them another number.
+priv fn App.select_items(a: App, items: Vec<u32>) needs { Ui } {
+    if items.len() == 0 { return }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let want: Set<u32> = Set.new()
+    match try index.Index.open(m.view_of()) {
+        .Err(_) => {}
+        .Ok(ix) => for i in items { if index.item_now(ix, v.overlay, i) is .Some(now) { let _ = want.insert(now) } }
+    }
+    let rows: Vec<u64> = []
+    for r in 0..v.found.len() {
+        if rows.len() == want.len() { break }
+        if want.contains(v.found[r]) { rows.push(r) }
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    for r in rows { a.set_row_state(r.to_i64(), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED) }
+}
+
+/// Goes back from results to the folder.
+priv fn App.leave_search(mut a: App) needs { Ui, Sys } {
+    a.names.asked = .None
+    a.names.disturbed = false
+    if !a.searching() { return }
+    a.show_listing([], 0)
+}
+
+priv fn column_of(by: index.Rank) -> model.Column {
+    match by { .Name => .Name, .Place => .Place, .Modified => .Modified, .Type => .Type, .Size => .Size }
+}
+
+/// Orders the results by a clicked column: up, down, then best match first again.
+pub fn App.sort_found(mut a: App, column: model.Column) needs { Ui, Sys, std.tasks.Tasks } {
+    let by: index.Rank = match column { .Place => .Place, .Modified => .Modified, .Type => .Type, .Size => .Size, _ => .Name }
+    let first = by is .Modified | .Size
+    let next: Option<Ordered> = .Some(Ordered { by, down: first })
+    if a.names.order is .Some(o) {
+        if o.by == by { next = if o.down == first { .Some(Ordered { by, down: !first }) } else { .None } }
+    }
+    a.names.order = next
+    a.names.asked = .None
+    a.run_search(false)
+}

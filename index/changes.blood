@@ -162,7 +162,7 @@ pub fn Overlay.new(count: u64) -> Overlay {
 @inline(always)
 pub fn is_dead(dead: [u64], e: u64) -> bool { ((dead[e >> 6] >> (e & 63)) & 1) != 0 }
 
-priv fn file_key(volume: u32, record: u32) -> u64 { (volume.to_u64() << 32) | record.to_u64() }
+pub fn file_key(volume: u32, record: u32) -> u64 { (volume.to_u64() << 32) | record.to_u64() }
 
 pub fn Overlay.apply(mut o: Overlay, ix: Index, b: Batch) {
     for c in b.changes { o.apply_one(ix, b.volume, c) }
@@ -241,7 +241,7 @@ pub fn item_mtime(ix: Index, o: Overlay, item: u32) -> u64 {
 pub fn item_is_folder(ix: Index, o: Overlay, item: u32) -> bool { (item_attrs(ix, o, item) & ATTR_DIRECTORY) != 0 }
 
 /// The first current name of a file, wherever it is recorded.
-priv fn item_of_file(ix: Index, o: Overlay, volume: u32, record: u32) -> Up {
+pub fn item_of_file(ix: Index, o: Overlay, volume: u32, record: u32) -> Up {
     if record == ROOT_RECORD { return .Root(volume) }
     if o.files.get_view(file_key(volume, record)) is .Some(places) {
         return if places.len() == 0 { .Lost } else { .Folder((ix.count + places[0].to_u64()).to_u32()) }
