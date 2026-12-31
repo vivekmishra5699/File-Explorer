@@ -11,6 +11,8 @@ pub const OPEN_EXISTING: u32 = 3
 pub const OPEN_ALWAYS: u32 = 4
 /// Needed to open a folder.
 pub const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+/// Reads go straight to the disk. Positions, lengths and memory must be multiples of 4096.
+pub const FLAG_NO_BUFFERING: u32 = 0x2000_0000
 pub const DRIVE_FIXED: u32 = 3
 
 /// `BY_HANDLE_FILE_INFORMATION`.
@@ -40,6 +42,10 @@ pub shareable extern service Kernel {
     fn close(h: u64) -> i32 = "CloseHandle"
     fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn read_file(h: u64, @ptr mut out: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn read_file_to(h: u64, address: u64, n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn alloc_pages(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn free_pages(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
+    fn copy_in(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlMoveMemory"
     fn write_file(h: u64, @ptr data: [u8], n: u32, mut wrote: u32, overlapped: u64) -> i32 = "WriteFile"
     fn seek(h: u64, to: i64, now: u64, how: u32) -> i32 = "SetFilePointerEx"
     fn file_size(h: u64, mut size: u64) -> i32 = "GetFileSizeEx"
@@ -88,6 +94,21 @@ pub fn read_at(h: u64, at: u64, mut out: [u8]) -> u64 needs { Kernel } fails { W
     let len = out.len().to_u32()
     if Kernel.read_file(h, mut out, len, mut got, 0) == 0 { fail WinError { what: "read", code: Kernel.last_error() } }
     got.to_u64()
+}
+
+/// Reads up to `out.len()` bytes at `at` through a handle opened with `FLAG_NO_BUFFERING`.
+pub fn read_direct(h: u64, at: u64, mut out: [u8]) -> u64 needs { Kernel } fails { WinError } {
+    let room = (out.len() + 4095) / 4096 * 4096
+    // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE: page-aligned, which a plain buffer isn't.
+    let pages = Kernel.alloc_pages(0, room, 0x3000, 4)
+    if pages == 0 { fail WinError { what: "memory for a read", code: Kernel.last_error() } }
+    defer { let _ = Kernel.free_pages(pages, 0, 0x8000) }
+    if Kernel.seek(h, at.to_i64(), 0, 0) == 0 { fail WinError { what: "seek", code: Kernel.last_error() } }
+    let got: u32 = 0
+    if Kernel.read_file_to(h, pages, room.to_u32(), mut got, 0) == 0 { fail WinError { what: "read", code: Kernel.last_error() } }
+    let n = if got.to_u64() < out.len() { got.to_u64() } else { out.len() }
+    Kernel.copy_in(mut out, pages, n)
+    n
 }
 
 pub fn write_all(h: u64, data: [u8]) needs { Kernel } fails { WinError } {

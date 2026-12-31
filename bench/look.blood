@@ -1,0 +1,41 @@
+/// `look FOLDER QUERY` searches the installed index from the command line and prints sizes and
+/// paths. `look FOLDER --under PATH` lists everything the index has below PATH, and
+/// `look FOLDER --big` the largest files. For checking the index against the real disk.
+namespace bench.look
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, index.BadSnapshot } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 { return }
+        let folder: str = args[0].clone()
+        let generation = index.read_current(std.sys.Fs.read(index.current_file(folder))?) ?? 0
+        let data = std.sys.Fs.read(index.snapshot_file(folder, generation))?
+        let log = std.sys.Fs.read(index.log_file(folder, generation))?
+        let ix = index.Index.open(data)?
+        let o = index.Overlay.new(ix.count)
+        let at = index.LOG_HEADER
+        while index.decode_batch(log, at) is .Some(f) {
+            o.apply(ix, f.batch)
+            at = f.next
+        }
+        let items: Vec<u32> = []
+        if args[1] == "--big" {
+            let sizes: Vec<u64> = []
+            for e in 0..ix.count { if ix.size(e) > 700_000_000 { items.push(e.to_u32()) } }
+        } else if args[1] == "--under" {
+            let place = index.find_path(ix, o, std.bytes.of_str(args[2]))
+            if place is .Lost { return }
+            items = index.search(ix, o, index.Query.parse("*"), .Some(index.Scope.of(ix, o, place)))
+        } else {
+            items = index.search(ix, o, index.Query.parse(args[1]), .None)
+        }
+        let out = std.bytes.Bytes.new()
+        for item in items {
+            if index.item_is_folder(ix, o, item) { out.push_byte('/') } else { out.push_u64(index.item_size(ix, o, item)) }
+            out.push_byte('\t')
+            out.push_bytes(index.item_path(ix, o, item))
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}

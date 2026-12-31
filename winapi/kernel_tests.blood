@@ -1,0 +1,35 @@
+namespace winapi
+
+test "a direct read returns the same bytes as an ordinary one" {
+    provide { Kernel } {
+        let path = r"C:\Windows\System32\kernel32.dll"
+        let plain = open_file(path, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, 0)?
+        let direct = open_file(path, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, FLAG_NO_BUFFERING)?
+        let a: Vec<u8> = Vec.filled(10_000, 0)
+        let b: Vec<u8> = Vec.filled(10_000, 0)
+        assert read_at(plain, 8192, mut a)? == 10_000
+        assert read_direct(direct, 8192, mut b)? == 10_000
+        assert a == b
+        let _ = Kernel.close(plain)
+        let _ = Kernel.close(direct)
+    }
+}
+
+test "drives and paths come out as text" {
+    provide { Kernel } {
+        assert drive_root('C') == "C:\\"
+        assert drive_letters({ kind => kind == DRIVE_FIXED }).contains('C')
+        let .Some(v) = volume_name('C') else { assert false; return }
+        assert v.file_system == "NTFS" && v.serial != 0
+        assert own_path().ends_with(".exe")
+    }
+}
+
+test "a missing file gives Windows' own error number" {
+    provide { Kernel } {
+        match try open_file(r"C:\no such file", GENERIC_READ, SHARE_ALL, OPEN_EXISTING, 0) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == 2
+        }
+    }
+}

@@ -208,6 +208,7 @@ pub struct Stored {
 const KIND_ATTRIBUTE_LIST: u32 = 0x20
 pub const KIND_NAME: u32 = 0x30
 pub const KIND_DATA: u32 = 0x80
+pub const KIND_BITMAP: u32 = 0xB0
 
 /// Finds the unnamed attribute `kind`, as its position in `rec`. `rec` must have its fix-ups applied.
 priv fn find_attribute(rec: [u8], kind: u32) -> Option<u64> {
@@ -241,6 +242,9 @@ priv fn stored_attribute(rec: [u8], kind: u32) -> Option<Stored> {
 
 /// Where the data of `rec` lives on disk. Used on the records that describe `$MFT` itself.
 pub fn stored_data(rec: [u8]) -> Option<Stored> { stored_attribute(rec, KIND_DATA) }
+
+/// Where the map of used records lives on disk: one bit per record, in record 0.
+pub fn stored_bitmap(rec: [u8]) -> Option<Stored> { stored_attribute(rec, KIND_BITMAP) }
 
 /// Where a large attribute list lives on disk, when it doesn't fit in its record.
 pub fn stored_attribute_list(rec: [u8]) -> Option<Stored> { stored_attribute(rec, KIND_ATTRIBUTE_LIST) }
@@ -296,6 +300,38 @@ pub fn decode_runs(runs: [u8]) -> Vec<Extent> {
         lcn = lcn.wrapping_add((raw << shift).to_i64() >> shift.to_i64())
         if lcn < 0 { return [] }
         out.push(Extent { start: lcn.to_u64(), count, sparse: false })
+    }
+    out
+}
+
+/// A run of records to read: `count` records starting at `first`.
+@derive(Copy, Eq)
+pub struct RecordRun { first: u64, count: u64 }
+
+/// The runs of records worth reading between `from` and `to`, given the bitmap of used records.
+/// Runs start and end on multiples of `align`, and gaps shorter than `gap` are read anyway, because
+/// one long read beats two short ones. Records past the end of the bitmap count as used.
+pub fn used_runs(bitmap: [u8], from: u64, to: u64, align: u64, gap: u64) -> Vec<RecordRun> {
+    let out: Vec<RecordRun> = []
+    let at = from
+    while at < to {
+        let end = if at + align < to { at + align } else { to }
+        let used = false
+        let i = at
+        while i < end && !used {
+            let byte = i / 8
+            if byte >= bitmap.len() || (bitmap[byte] >> (i % 8).to_u8()) & 1 != 0 { used = true }
+            i += 1
+        }
+        if used {
+            let n = out.len()
+            if n > 0 && at - (out[n - 1].first + out[n - 1].count) < gap {
+                out[n - 1].count = end - out[n - 1].first
+            } else {
+                out.push(RecordRun { first: at, count: end - at })
+            }
+        }
+        at = end
     }
     out
 }

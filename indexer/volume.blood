@@ -9,6 +9,8 @@ const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4
 
 const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179
 const CHUNK: u64 = 4 * 1024 * 1024
+/// Unused stretches of the file table at least this long aren't read.
+const SKIP_BYTES: u64 = 256 * 1024
 /// Recent changes may not have reached the disk when the file table is read, so following starts
 /// this many journal bytes earlier. Replaying a change twice does no harm.
 const JOURNAL_SLACK: u64 = 2 * 1024 * 1024
@@ -183,11 +185,16 @@ pub fn read_change(h: u64, g: Geometry, record: u32) -> index.Change needs { win
 priv fn attribute_list(h: u64, g: Geometry, rec: [u8]) -> Vec<u8> needs { winapi.Kernel } {
     let here = index.resident_attribute_list(rec)
     if here.len() > 0 { return here }
-    let .Some(stored) = index.stored_attribute_list(rec) else { return [] }
-    if stored.len > 1024 * 1024 { return [] }
+    if index.stored_attribute_list(rec) is .Some(s) { read_stored(h, g, s, 1024 * 1024) } else { [] }
+}
+
+/// Reads something a record keeps elsewhere on the disk. Nothing when it is longer than `limit` or
+/// can't be read.
+priv fn read_stored(h: u64, g: Geometry, stored: index.Stored, limit: u64) -> Vec<u8> needs { winapi.Kernel } {
+    if stored.len > limit { return [] }
     let out: Vec<u8> = []
     for e in stored.extents {
-        if e.sparse || e.count * g.cluster > 1024 * 1024 { return [] }
+        if e.sparse || e.count * g.cluster > limit * 2 { return [] }
         let part: Vec<u8> = Vec.filled(e.count * g.cluster, 0)
         match try winapi.read_at(h, e.start * g.cluster, mut part) {
             .Ok(_) => out.push_bytes(part)
@@ -220,6 +227,8 @@ priv fn table_pieces(h: u64, g: Geometry) -> Vec<Piece> needs { winapi.Kernel } 
             if index.stored_data(more) is .Some(s) { runs.push(s.clone()) }
         }
     }
+    let bitmap: Vec<u8> = []
+    if index.stored_bitmap(rec) is .Some(s) { bitmap = read_stored(h, g, s, 16 * 1024 * 1024) }
     let out: Vec<Piece> = []
     let covered: u64 = 0
     for s in runs {
@@ -227,12 +236,20 @@ priv fn table_pieces(h: u64, g: Geometry) -> Vec<Piece> needs { winapi.Kernel } 
         for e in s.extents {
             let len = e.count * g.cluster
             let end = if at + len < g.table_bytes { at + len } else { g.table_bytes }
-            let from = at
-            while from < end && !e.sparse {
-                let n = if end - from < CHUNK { end - from } else { CHUNK }
-                out.push(Piece { disk_at: e.start * g.cluster + (from - at), len: n, first_record: (from / g.record).to_u32() })
-                covered += n
-                from += n
+            if at < end && !e.sparse {
+                covered += end - at
+                // Clusters can be smaller than a record, so an extent can start in the middle of one.
+                let first = (at + g.record - 1) / g.record
+                let page = if g.record < 4096 { 4096 / g.record } else { 1 }
+                for r in index.used_runs(bitmap, first, end / g.record, page, SKIP_BYTES / g.record) {
+                    let from = r.first * g.record
+                    let stop = (r.first + r.count) * g.record
+                    while from < stop {
+                        let n = if stop - from < CHUNK { stop - from } else { CHUNK }
+                        out.push(Piece { disk_at: e.start * g.cluster + (from - at), len: n, first_record: (from / g.record).to_u32() })
+                        from += n
+                    }
+                }
             }
             at += len
         }
@@ -245,11 +262,14 @@ priv fn table_pieces(h: u64, g: Geometry) -> Vec<Piece> needs { winapi.Kernel } 
 
 priv fn read_piece(g: Geometry, p: Piece) -> Option<index.Parsed> needs { winapi.Kernel } {
     // Each piece opens the drive again, so reads from different threads don't wait for each other.
-    let h = match try open_volume(g.letter) { .Ok(h) => h, .Err(_) => return .None }
+    // They skip Windows' file cache, so a scan doesn't push other programs' files out of memory.
+    let h = match try winapi.open_file(device_path(g.letter), winapi.GENERIC_READ, winapi.SHARE_ALL, winapi.OPEN_EXISTING, winapi.FLAG_NO_BUFFERING) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
     defer { let _ = winapi.Kernel.close(h) }
-    let sectors = (p.len + 4095) / 4096 * 4096
-    let data: Vec<u8> = Vec.filled(sectors, 0)
-    let got = match try winapi.read_at(h, p.disk_at, mut data) { .Ok(n) => n, .Err(_) => return .None }
+    let data: Vec<u8> = Vec.filled(p.len, 0)
+    let got = match try winapi.read_direct(h, p.disk_at, mut data) { .Ok(n) => n, .Err(_) => return .None }
     if got < p.len { return .None }
     let out = index.Parsed.new()
     out.text.reserve_u8(p.len / 32)

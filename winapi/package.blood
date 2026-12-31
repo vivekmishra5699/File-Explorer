@@ -8,7 +8,7 @@ Package {
             "FindClose", "FindFirstFileW", "FindNextFileW", "GetDriveTypeW", "GetExitCodeProcess",
             "GetFileInformationByHandle", "GetFileSizeEx", "GetLastError", "GetLogicalDrives",
             "GetModuleFileNameW", "GetSystemTimeAsFileTime", "GetVolumeInformationW", "MoveFileExW", "ReadFile",
-            "SetFilePointerEx", "Sleep", "WaitForSingleObject", "WriteFile",
+            "RtlMoveMemory", "SetFilePointerEx", "Sleep", "VirtualAlloc", "VirtualFree", "WaitForSingleObject", "WriteFile",
         ]
         windows: Link { libs: ["kernel32"] }
     }
