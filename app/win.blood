@@ -442,6 +442,8 @@ pub const WM_COPYDATA: u32 = 0x4A
 pub const WM_SYSKEYUP: u32 = 0x105
 pub const WM_SYSCOMMAND: u32 = 0x112
 pub const WM_MOUSEWHEEL: u32 = 0x20A
+pub const WM_VSCROLL: u32 = 0x115
+pub const WM_PRINTCLIENT: u32 = 0x318
 pub const WM_HOTKEY: u32 = 0x312
 /// A worker has news.
 pub const WM_NEWS: u32 = 0x8001

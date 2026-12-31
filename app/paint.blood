@@ -74,6 +74,9 @@ const CDRF_NOTIFYITEMDRAW: i64 = 0x20
 /// through them one by one.
 pub fn draw_list(f: Frame, n: DrawNotice) -> i64 needs { Ui, Sys, Paint, Smooth } {
     if n.stage != CDDS_PREPAINT || f.draw_icon == 0 { return CDRF_DODEFAULT }
+    // The list also sends this when it only measures a row, as it does for every move of the mouse and
+    // every click. Drawing then would go straight to the screen, and be seen as a blink.
+    if !(std.hot.try_with_box<Bar, bool>(f.bar) { b => b.painting } ?? true) { return CDRF_DODEFAULT }
     let count = Ui.send(f.list, LVM_GETITEMCOUNT, 0, 0).to_u64()
     let p = f.look
     if count == 0 {
@@ -226,7 +229,13 @@ pub fn head_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 let _ = Paint.back_color(w, f.look.field)
                 return f.field_brush.to_i64()
             }
-            return Ui.call_old(f.old_list, h, m, w, l)
+            let paints = m == WM_PAINT || m == WM_PRINTCLIENT
+            if paints { let _ = std.hot.try_with_box_mut<Bar, ()>(f.bar) { mut b => b.painting = true } }
+            let result = Ui.call_old(f.old_list, h, m, w, l)
+            if paints { let _ = std.hot.try_with_box_mut<Bar, ()>(f.bar) { mut b => b.painting = false } }
+            // The rows that came into sight belong to the ones that moved.
+            if m == WM_MOUSEWHEEL || m == WM_VSCROLL { let _ = Ui.update(h) }
+            return result
         }
         match m {
             WM_PAINT => {

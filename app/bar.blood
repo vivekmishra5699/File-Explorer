@@ -32,6 +32,8 @@ pub struct Bar {
     active: bool = true
     spots: Vec<Spot> = []
     hot: i64 = 0
+    /// The list is drawing itself right now.
+    painting: bool = false
     down: i64 = 0
 }
 
