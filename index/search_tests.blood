@@ -244,7 +244,7 @@ priv fn slow_search(ix: Index, o: Overlay, q: Query) -> Vec<u32> {
         if i >= ix.count && !o.extras[i - ix.count].alive { continue }
         let name = item_name(ix, o, item)
         if !q.fits(name) { continue }
-        if starts_with_folded(name, q.whole) { front.push(item) } else { back.push(item) }
+        if starts_with_folded(name, q.start) { front.push(item) } else { back.push(item) }
     }
     front.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }
     back.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }

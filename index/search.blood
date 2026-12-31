@@ -17,8 +17,10 @@ pub struct Term {
 }
 
 pub struct Query {
-    /// The whole query in lower case, for ranking names that start with it.
+    /// The whole query in lower case.
     whole: Vec<u8>
+    /// Names that start with this come first: the whole query, or the first of several words.
+    start: Vec<u8>
     terms: Vec<Term>
 }
 
@@ -26,7 +28,7 @@ pub struct Query {
 pub fn Query.parse(text: str) -> Query {
     let trimmed = std.bytes.of_str(text.trim())
     let folded = fold_name(trimmed)
-    let q = Query { whole: [], terms: [] }
+    let q = Query { whole: [], start: [], terms: [] }
     let word: Vec<u8> = []
     let quoted = false
     let had_quote = false
@@ -46,6 +48,7 @@ pub fn Query.parse(text: str) -> Query {
     }
     if word.len() > 0 { q.terms.push(make_term(word, had_quote)) }
     for b in folded { if b != '"' { q.whole.push(b) } }
+    q.start = if q.terms.len() > 1 { q.terms[0].text.clone() } else { q.whole.clone() }
     q
 }
 
@@ -242,7 +245,7 @@ priv fn odd_hits(ix: Index, dead: [u64], q: Query, scope: Option<Scope>) -> Vec<
 
 priv fn beyond_ascii(q: Query) -> bool { std.bytes.find_non_ascii(q.whole, 0, q.whole.len()) < q.whole.len() }
 
-/// Finds every item that matches `q`, best first: names that start with the query, then the rest,
+/// Finds every item that matches `q`, best first: names that start with `q.start`, then the rest,
 /// each in name order. `scope` limits the search to one folder.
 pub fn search(ix: Index, o: Overlay, q: Query, scope: Option<Scope>) -> Vec<u32> needs { std.tasks.Tasks } {
     let out: Vec<u32> = []
@@ -290,11 +293,11 @@ priv fn finish(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, move parts
             parts = [merged.clone()]
         }
     }
-    let lo = ix.bound(q.whole, false).to_u32()
-    let hi = ix.bound(q.whole, true).to_u32()
+    let lo = ix.bound(q.start, false).to_u32()
+    let hi = ix.bound(q.start, true).to_u32()
     let front: Vec<u32> = []
     let back: Vec<u32> = []
-    for x in extra_hits(ix, o, q, scope) { if starts_with_folded(o.folded(x.to_u64()), q.whole) { front.push(x) } else { back.push(x) } }
+    for x in extra_hits(ix, o, q, scope) { if starts_with_folded(o.folded(x.to_u64()), q.start) { front.push(x) } else { back.push(x) } }
 
     let runs: Vec<Run> = []
     let total: u64 = 0

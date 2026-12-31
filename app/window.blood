@@ -333,7 +333,8 @@ pub fn make_window(mut f: Frame) -> u64 needs { std.Unsafe, Ui, Sys } {
     let instance = Ui.module(0)
     let _ = Ui.register(WndClass {
         proc: Ui.window_callback(), instance, cursor: Ui.load_cursor(0, 32512), brush: 6, name
-        icon: Ui.load_icon(0, 32512)
+        // The program's own, see `package.blood`.
+        icon: Ui.load_icon(instance, 1)
     })
     // CW_USEDEFAULT for the position
     f.top = Ui.create(0, winapi.wide("FastExplorer"), winapi.wide("Fast Explorer"), WS_TOP, -2147483648, 0, 100, 100, 0, 0, instance, 0)

@@ -39,6 +39,7 @@ Package {
         }
     }
     windows: Windows {
+        icon: "fx.ico"
         product: "Fast Explorer"
         description: "Fast Explorer"
     }
