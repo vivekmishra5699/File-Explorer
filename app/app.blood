@@ -1003,7 +1003,9 @@ priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, Paint
             a.lay_out_now()
         }
         .Activated => {
-            if e.a == 0 { a.last_focus = e.b.to_u64() } else {
+            // Windows' progress window comes to the front for a moment when a folder is made. The name
+            // that opened meanwhile keeps the keyboard, or it would close again.
+            if e.a == 0 { a.last_focus = e.b.to_u64() } else if !a.name_open() {
                 let _ = Ui.set_focus(if a.last_focus == 0 || a.last_focus == a.f.address { a.f.list } else { a.last_focus })
             }
             a.check_cut()

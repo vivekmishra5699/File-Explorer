@@ -55,6 +55,10 @@ on two drives. Search times run from the key press until the results are drawn.
 | Memory used by the index | under 250 MB | 165 MB for the whole program |
 | First index of both drives | under 15 s | **99 s, missed** |
 
+The key press times are from a quiet PC. In later runs with other programs open, 95% of key presses
+took 18 to 28 ms. Quick search has only been timed that way: 6 to 13 ms for the middle value, and 18
+to 35 ms for 95% of key presses.
+
 The first index takes long because the complete file tables have to be read from the disk. It is made
 once, in the background. After that the indexer carries on from where it stopped. The 99 s are from an
 earlier version of the reader; the current one skips unused parts and has not been timed yet.
