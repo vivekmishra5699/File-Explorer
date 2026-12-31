@@ -938,6 +938,8 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys, winapi.Kernel, std.ta
         .Programs { list } => a.learn_programs(list)
         .Recalled { data } => a.learn_recent(data)
         .Gone { paths } => a.forget_gone(paths)
+        .Rates { rates, at } => a.learn_rates(.Some(rates.clone()), at)
+        .NoRates => a.learn_rates(.None, 0)
         .Operated { op, outcome, undoing } => {
             a.operated(op, outcome, undoing)
             if a.closing && a.busy == 0 { let _ = Ui.destroy(a.f.top) }

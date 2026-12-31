@@ -8,7 +8,7 @@ const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
 /// The start of the window's life, in order: controls, tree, first folder, then messages.
 pub fn main() needs { std.sys.Env, std.sys.Fs } {
     let options = read_options(std.os.args())
-    provide { std.Unsafe, Ui, Sys, Com, Paint, Smooth, winapi.Kernel, std.tasks.PoolTasks } {
+    provide { std.Unsafe, Ui, Sys, Net, Com, Paint, Smooth, winapi.Kernel, std.tasks.PoolTasks } {
         // A copy that rests in the background shows the folder faster than a new one.
         if options.plain && hand_over(options.folder) { return }
         let _ = Sys.ole_start(0)
@@ -98,7 +98,7 @@ priv fn use_icons(mut a: App) needs { Ui, Sys } {
 }
 
 /// Runs the workers and the window until it is closed.
-priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, Paint, Smooth, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
+priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Net, Com, Paint, Smooth, winapi.Kernel, std.tasks.Tasks, std.sys.Fs } {
     let desk = Desk { hwnd: a.f.top }
     let folders: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let trees: std.sync.Channel<Job> = std.sync.Channel.new(0)

@@ -1,0 +1,133 @@
+/// Texts that lead to the web: addresses of sites, and searches. Nothing is sent from here; the
+/// browser opens an address once somebody picks it.
+namespace model
+
+/// `first` ones were asked for in so many words, such as `youtube lofi`, and go above the files.
+pub struct Link { name: str, address: str, detail: str, first: bool }
+
+priv const SURE_ENDINGS: str = "com|org|net|edu|gov|co.in|co.uk|gov.in|ac.in|org.in|info|online|site|website|store|shop|tech|cloud|blog|news|wiki|xyz|live|tv"
+priv const ENDINGS: str = "in|io|ai|app|dev|co|me|us|uk|de|fr|it|es|nl|eu|ca|au|jp|cn|ru|br|ch|se|no|be|at|dk|fi|pl|ie|nz|sg|ae|gg|sh|so|to|ly|fm|gl|link|page|biz|email|life|world|space|games|studio|design|agency|digital|media|team|work"
+
+/// The site whose address this is.
+pub fn site_in(text: str) -> Option<Link> {
+    let typed = text.trim()
+    let q = index.fold_ascii(std.bytes.of_str(typed))
+    if q.len() < 4 || q.contains(32) || q.contains('\\') || q.contains('@') { return .None }
+    let full = begins(q, b"https://") || begins(q, b"http://")
+    let from: u64 = if begins(q, b"https://") { 8 } else if full { 7 } else { 0 }
+    let to = from
+    while to < q.len() && q[to] != '/' && q[to] != ':' && q[to] != '?' && q[to] != '#' { to += 1 }
+    let host = q[from..to].to_vec()
+    if host.len() == 0 || host[0] == '.' || host[0] == '-' || host[host.len() - 1] == '.' { return .None }
+    let dot: Option<u64> = .None
+    for i in 0..host.len() {
+        let b = host[i]
+        if !is_letter(b) && !is_digit(b) && b != '.' && b != '-' { return .None }
+        if b == '.' && i > 0 && host[i - 1] == '.' { return .None }
+        if b == '.' { dot = .Some(i) }
+    }
+    let own = host.view_of() == b"localhost"
+    let ending: Vec<u8> = match dot { .Some(i) => host[i + 1..host.len()].to_vec(), .None => [] }
+    let sure = full || own || begins(host, b"www.") || is_named(SURE_ENDINGS, ending)
+    if !sure && !is_named(ENDINGS, ending) { return .None }
+    if !full && !own && ending.len() == 0 { return .None }
+    let address = if full { typed.clone() } else { "${if own { "http" } else { "https" }}://$typed" }
+    .Some(Link { name: "Open $typed", address, detail: "In your browser", first: sure || to < q.len() })
+}
+
+/// What a text is looked up with: the words it starts or ends with, the name shown, and the address
+/// that the rest goes behind.
+priv struct Finder { before: str = "", after: str = "", name: str, address: str, keep: bool = false }
+
+priv const FINDERS: [Finder; 24] = [
+    Finder { before: "google ", name: "Search Google for", address: "https://www.google.com/search?q=" }
+    Finder { before: "search web for ", name: "Search Google for", address: "https://www.google.com/search?q=" }
+    Finder { before: "search the web for ", name: "Search Google for", address: "https://www.google.com/search?q=" }
+    Finder { before: "search for ", name: "Search Google for", address: "https://www.google.com/search?q=" }
+    Finder { before: "youtube ", name: "Search YouTube for", address: "https://www.youtube.com/results?search_query=" }
+    Finder { before: "yt ", name: "Search YouTube for", address: "https://www.youtube.com/results?search_query=" }
+    Finder { before: "wikipedia ", name: "Look up on Wikipedia:", address: "https://en.wikipedia.org/w/index.php?search=" }
+    Finder { before: "wiki ", name: "Look up on Wikipedia:", address: "https://en.wikipedia.org/w/index.php?search=" }
+    Finder { before: "who is ", name: "Look up on the web:", address: "https://www.google.com/search?q=", keep: true }
+    Finder { before: "maps ", name: "Show on the map:", address: "https://www.google.com/maps/search/?api=1&query=" }
+    Finder { before: "map of ", name: "Show on the map:", address: "https://www.google.com/maps/search/?api=1&query=" }
+    Finder { before: "where is ", name: "Show on the map:", address: "https://www.google.com/maps/search/?api=1&query=" }
+    Finder { before: "directions to ", name: "Show the way to", address: "https://www.google.com/maps/dir/?api=1&destination=" }
+    Finder { before: "define ", name: "Look up the meaning of", address: "https://www.google.com/search?q=define+" }
+    Finder { before: "meaning of ", name: "Look up the meaning of", address: "https://www.google.com/search?q=define+" }
+    Finder { before: "definition of ", name: "Look up the meaning of", address: "https://www.google.com/search?q=define+" }
+    Finder { after: " meaning", name: "Look up the meaning of", address: "https://www.google.com/search?q=define+" }
+    Finder { after: " definition", name: "Look up the meaning of", address: "https://www.google.com/search?q=define+" }
+    Finder { before: "translate ", name: "Translate", address: "https://translate.google.com/?sl=auto&tl=en&op=translate&text=" }
+    Finder { before: "weather in ", name: "Weather in", address: "https://www.google.com/search?q=weather+in+" }
+    Finder { before: "weather ", name: "Weather in", address: "https://www.google.com/search?q=weather+in+" }
+    Finder { after: " weather", name: "Weather in", address: "https://www.google.com/search?q=weather+in+" }
+    Finder { before: "news about ", name: "News about", address: "https://news.google.com/search?q=" }
+    Finder { before: "images of ", name: "Pictures of", address: "https://www.google.com/search?udm=2&q=" }
+]
+
+/// A search in the browser for what was typed.
+pub fn search_link(text: str) -> Option<Link> {
+    let typed = std.bytes.of_str(text.trim())
+    if typed.len() == 0 { return .None }
+    let low = index.fold_ascii(typed)
+    if low.view_of() == b"weather" || low.view_of() == b"weather today" { return .Some(Link { name: "Weather", address: "https://www.google.com/search?q=weather", detail: "In your browser", first: true }) }
+    for f in FINDERS {
+        let from = f.before.len()
+        let end = f.after.len()
+        if low.len() <= from + end || !begins(low, std.bytes.of_str(f.before)) || low[low.len() - end..low.len()] != std.bytes.of_str(f.after).view_of() { continue }
+        let what = trim_spaces(typed[from..typed.len() - end])
+        if what.len() == 0 { continue }
+        return .Some(Link { name: "${f.name} ${text_of(what)}", address: "${f.address}${escaped(if f.keep { typed.view_of() } else { what.view_of() })}", detail: "In your browser", first: true })
+    }
+    .Some(Link { name: "Search the web for ${text_of(typed)}", address: "https://www.google.com/search?q=${escaped(typed)}", detail: "In your browser", first: false })
+}
+
+/// A text the way it goes into an address.
+fn escaped(text: [u8]) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for b in text {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push(b) } else if b == ' ' { out.push('+') } else {
+            out.push('%')
+            out.push(digits[(b >> 4).to_u64()])
+            out.push(digits[(b & 15).to_u64()])
+        }
+    }
+    text_of(out)
+}
+
+// ---- things this PC can do ----
+
+@derive(Copy, Eq)
+pub enum Deed { Lock, Sleep, SignOut, Restart, ShutDown, EmptyBin }
+
+/// `names` are what else people call it, with `|` between them, and `ask` is what has to be answered
+/// with yes first.
+pub struct Command { deed: Deed, name: str, names: str, glyph: u32, ask: str = "" }
+
+pub const COMMANDS: [Command; 6] = [
+    Command { deed: .Lock, name: "Lock", names: "lock pc|lock screen|lock computer", glyph: 0xE72E }
+    Command { deed: .Sleep, name: "Sleep", names: "sleep pc|suspend|standby", glyph: 0xE708 }
+    Command { deed: .SignOut, name: "Sign out", names: "signout|log out|logout|log off|logoff", glyph: 0xF3B1, ask: "Sign out now?\n\nPrograms that are open will be closed." }
+    Command { deed: .Restart, name: "Restart", names: "reboot|restart pc|restart computer", glyph: 0xE777, ask: "Restart this PC now?\n\nPrograms that are open will be closed." }
+    Command { deed: .ShutDown, name: "Shut down", names: "shutdown|shut down pc|power off|turn off|switch off", glyph: 0xE7E8, ask: "Shut down this PC now?\n\nPrograms that are open will be closed." }
+    Command { deed: .EmptyBin, name: "Empty Recycle Bin", names: "empty bin|empty trash|clear recycle bin|empty the recycle bin", glyph: 0xE74D, ask: "Empty the Recycle Bin?\n\nEverything in it will be deleted for good." }
+]
+
+/// How well a command fits, like `name_level`, and 0 only when it was typed in full. It takes three
+/// letters, so that nobody meets "Shut down" by accident.
+pub fn Command.level(c: Command, q: index.Query) -> Option<u32> {
+    if q.whole.len() < 3 { return .None }
+    if is_named(c.names, q.whole) || index.fold_ascii(std.bytes.of_str(c.name)).view_of() == q.whole.view_of() { return .Some(0) }
+    let best: u32 = name_level(q, std.bytes.of_str(c.name)) ?? 9
+    let all = std.bytes.of_str(c.names)
+    let from: u64 = 0
+    for i in 0..all.len() + 1 {
+        if i < all.len() && all[i] != '|' { continue }
+        let level = name_level(q, all[from..i]) ?? 9
+        if level < best { best = level }
+        from = i + 1
+    }
+    if best >= 4 { .None } else if best == 0 { .Some(1) } else { .Some(best) }
+}

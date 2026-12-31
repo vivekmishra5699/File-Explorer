@@ -1,0 +1,338 @@
+/// What quick search answers without looking for a file.
+namespace model
+
+priv fn sum_of(text: str) -> str {
+    match work_out(text) { .Some(a) => a.text.clone(), .None => "nothing" }
+}
+
+test "percentages work the way people mean them" {
+    assert sum_of("500 + 10%") == "550"
+    assert sum_of("500 - 10%") == "450"
+    assert sum_of("20% off 500") == "400"
+    assert sum_of("18% of 2,500") == "450"
+    assert sum_of("10% + 5%") == "0.15"
+    assert sum_of("100 + 2*5%") == "100.1"
+    assert sum_of("50 is what % of 200") == "25%"
+    assert sum_of("50 as a % of 200") == "25%"
+    assert sum_of("what percent of 200 is 50?") == "25%"
+}
+
+test "functions and words in sums" {
+    assert sum_of("sqrt 2") == "1.4142135624"
+    assert sum_of("square root of 81") == "9"
+    assert sum_of("2 pi") == "nothing"
+    assert sum_of("2*pi") == "6.2831853072"
+    assert sum_of("sin 30°") == "0.5"
+    assert sum_of("sin(30 deg)") == "0.5"
+    assert sum_of("sin(180°)") == "0"
+    assert sum_of("cos(0)") == "1"
+    assert sum_of("log(1000)") == "3"
+    assert sum_of("ln(e)") == "1"
+    assert sum_of("log2 8") == "3"
+    assert sum_of("5!") == "120"
+    assert sum_of("2^0.5") == "1.4142135624"
+    assert sum_of("2**8") == "256"
+    assert sum_of("17 mod 5") == "2"
+    assert sum_of("5²") == "25"
+    assert sum_of("5 plus 3 times 2") == "11"
+    assert sum_of("what is 12 * 12?") == "144"
+    assert sum_of("100 divided by 8") == "12.5"
+    assert sum_of("0.3 - 0.1 - 0.2") == "0"
+}
+
+test "numbers in words" {
+    assert sum_of("2 lakh") == "200000"
+    assert sum_of("1.5 crore") == "15000000"
+    assert sum_of("2 lakh 50 thousand") == "250000"
+    assert sum_of("5k + 3") == "5003"
+    assert sum_of("3 million / 4") == "750000"
+    assert sum_of("1e6 * 2") == "2000000"
+    assert sum_of("two + two") == "4"
+    assert sum_of("2^200") == "1.606938044e60"
+}
+
+test "names of files are no sums" {
+    for t in ["10k", "e", "one", "a", "log", "log file", "sin city", "of", "x", "5 x", "a-b", "report 2", "round table", "hundreds", "abs.txt", "exp", "e.txt", "pi.py", "5!a"] { assert work_out(t) is .None }
+}
+
+priv fn unit_of(text: str) -> str {
+    match convert_units(text) { .Some(a) => a.text.clone(), .None => "nothing" }
+}
+
+test "units are converted" {
+    assert unit_of("10 km to miles") == "6.21371 miles"
+    assert unit_of("10km in mi") == "6.21371 miles"
+    assert unit_of("72 f in c") == "22.22 degrees Celsius"
+    assert unit_of("72°F to °C") == "22.22 degrees Celsius"
+    assert unit_of("-40 c to f") == "-40 degrees Fahrenheit"
+    assert unit_of("0 k to c") == "-273.15 degrees Celsius"
+    assert unit_of("100 degrees in f") == "212 degrees Fahrenheit"
+    assert unit_of("5 ft 6 in to cm") == "167.64 centimeters"
+    assert unit_of("5'6\" in cm") == "167.64 centimeters"
+    assert unit_of("5'6 to cm") == "167.64 centimeters"
+    assert unit_of("6 lb 4 oz in kg") == "2.83495 kilograms"
+    assert unit_of("1 hr 30 min in minutes") == "90 minutes"
+    assert unit_of("12 inches to feet") == "1 foot"
+    assert unit_of("1 mile in mm") == "1,609,344 millimeters"
+    assert unit_of("2 tola in grams") == "23.3276 grams"
+    assert unit_of("8 oz to ml") == "236.588 milliliters"
+    assert unit_of("8 oz to g") == "226.796 grams"
+    assert unit_of("100 sq ft to sq m") == "9.2903 square meters"
+    assert unit_of("100 gaj in sq ft") == "900 square feet"
+    assert unit_of("1 gb in mb") == "1,000 MB"
+    assert unit_of("1 gib in mib") == "1,024 MiB"
+    assert unit_of("100 mbps to mb/s") == "12.5 MB/s"
+    assert unit_of("(5+5) km to m") == "10,000 meters"
+    assert unit_of("10 pounds to kg") == "4.53592 kilograms"
+    assert unit_of("180 deg to rad") == "3.14159 radians"
+}
+
+test "what was converted is repeated" {
+    match convert_units("5 ft 6 in to cm") { .Some(a) => assert a.detail == "5 ft 6 in", .None => assert false }
+    match convert_units("100 cm2 to m2") { .Some(a) => assert a.detail == "100 square centimeters", .None => assert false }
+    match convert_units("180 cm in feet") { .Some(a) => assert a.detail == "180 centimeters  ·  5 ft 10.9 in", .None => assert false }
+}
+
+test "ways of asking about units" {
+    assert unit_of("how many km in 5 miles") == "8.04672 kilometers"
+    assert unit_of("how many feet are in a mile?") == "5,280 feet"
+    assert unit_of("convert 10 kg to lbs") == "22.0462 pounds"
+    assert unit_of("what is 10 kg in lbs") == "22.0462 pounds"
+    assert unit_of("km to miles") == "0.621371 miles"
+    assert unit_of("a mile in km") == "1.60934 kilometers"
+    assert unit_of("10 kg") == "22.0462 pounds"
+    assert unit_of("10 kg to") == "22.0462 pounds"
+    assert unit_of("10 kg to pou") == "22.0462 pounds"
+    assert unit_of("10 cm = in") == "3.93701 inches"
+    assert unit_of("10 in in cm") == "25.4 centimeters"
+}
+
+test "other texts are no units" {
+    for t in ["km", "10", "10 m", "notes to c", "5 s", "10 km to kg", "kg", "mile", "in", "to", "report in pdf", "2 files", "3d", "4k", "5 min", "100 mb", "how many", "c"] { assert convert_units(t) is .None }
+}
+
+priv fn some_rates() -> Rates {
+    let list = "{\"date\": \"2026-12-31\",\"usd\":{\"aed\":3.6725,\"eur\":0.8,\"gbp\":0.5,\"inr\":93.8434,\"jpy\":150,\"btc\":0.00001,\"1inch\":7,\"usd\":1,\"cad\":1.25,\"aaa\":1,\"bbb\":1,\"ccc\":1,\"ddd\":1,\"eee\":1,\"fff\":1,\"ggg\":1,\"hhh\":1,\"iii\":1,\"jjj\":1,\"kgs\":87,\"xaf\":600}}"
+    // The list has it without the space.
+    let text = std.bytes.of_str(list)
+    let tight: Vec<u8> = [b for b in text if b != 32]
+    match read_rates(tight) { .Some(r) => r.clone(), .None => Rates {} }
+}
+
+priv fn coins_of(text: str) -> str {
+    match convert_money(text, .Some(some_rates()), b"INR") {
+        .No => "nothing"
+        .NeedsRates => "rates"
+        .Answers(list) => {
+            let all = ""
+            for a in list { all = if all.is_empty() { a.text.clone() } else { "$all; ${a.text}" } }
+            all
+        }
+    }
+}
+
+test "exchange rates are read" {
+    let r = some_rates()
+    assert r.day == "2026-12-31"
+    assert (r.of(b"INR") ?? 0.0) == 93.8434
+    assert r.of(b"INC") is .None
+    let days = "<Cube time='2026-12-31'><Cube currency='USD' rate='1.25'/><Cube currency='INR' rate='100'/>"
+    for c in ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ", "KKK", "LLL", "MMM", "NNN", "OOO", "PPP", "QQQ", "RRR", "SSS"] { days = "$days<Cube currency='$c' rate='2.5'/>" }
+    match read_rates(std.bytes.of_str(days)) {
+        .None => assert false
+        .Some(e) => {
+            assert (e.of(b"INR") ?? 0.0) == 80.0
+            assert (e.of(b"EUR") ?? 0.0) == 0.8
+        }
+    }
+    for bad in ["", "{}", "<html>Sign in to this network</html>", "{\"date\":\"2026-12-31\",\"usd\":{\"inr\":93}}"] { assert read_rates(std.bytes.of_str(bad)) is .None }
+}
+
+test "money is converted" {
+    assert coins_of("10 usd to inr") == "938.43 Indian rupees"
+    assert coins_of("10 dollars in rupees") == "938.43 Indian rupees"
+    assert coins_of("$10 in inr") == "938.43 Indian rupees"
+    assert coins_of("$10 to €") == "8 euros"
+    assert coins_of("usd 10 to eur") == "8 euros"
+    assert coins_of("₹93.8434 in $") == "1 US dollar"
+    assert coins_of("rs. 500 to usd") == "5.33 US dollars"
+    assert coins_of("2 lakh rupees in dollars") == "2,131.21 US dollars"
+    assert coins_of("$2000 to inr") == "1,87,686.80 Indian rupees"
+    assert coins_of("$5m in inr") == "46,92,17,000 Indian rupees"
+    assert coins_of("10 canadian dollars to usd") == "8 US dollars"
+    assert coins_of("10 pounds to rupees") == "1,876.87 Indian rupees"
+    assert coins_of("usd to inr") == "93.84 Indian rupees"
+    assert coins_of("1 bitcoin in usd") == "100,000 US dollars"
+    assert coins_of("1 inr to btc") == "0.000000106561 bitcoins"
+    assert coins_of("10 xaf to usd") == "0.0166667 US dollars"
+    assert coins_of("how much is 10 dollars in rupees?") == "938.43 Indian rupees"
+    assert coins_of("how many rupees in 10 dollars") == "938.43 Indian rupees"
+    assert coins_of("(10+5) dollars to inr") == "1,407.65 Indian rupees"
+    assert coins_of("ten dollars to inr") == "938.43 Indian rupees"
+}
+
+test "money without a second currency is shown in the usual ones" {
+    assert coins_of("10 dollars to usd") == "938.43 Indian rupees; 8 euros; 5 British pounds"
+    assert coins_of("10 dollars") == "938.43 Indian rupees; 8 euros; 5 British pounds"
+    assert coins_of("100 rupees") == "1.07 US dollars; 0.85 euros; 0.53 British pounds"
+    assert coins_of("10 dollars to ru") == "938.43 Indian rupees"
+    assert coins_of("10 dollars to") == "938.43 Indian rupees; 8 euros; 5 British pounds"
+}
+
+test "other texts are no money" {
+    for t in ["dollars", "usd", "10", "10 pounds to kg", "10 kg", "real", "report to usd.pdf", "rs", "all to pdf", "10 files", "cup", "try", "10 km to miles"] { assert coins_of(t) == "nothing" }
+}
+
+test "money is recognised before there are rates" {
+    assert convert_money("10 dollars to inr", .None, b"INR") is .NeedsRates
+    assert convert_money("10 kg", .None, b"INR") is .No
+    assert convert_money("invoice", .None, b"INR") is .No
+    assert money_of_zone("India Standard Time") is .Some(_)
+    assert money_of_zone("Pacific Standard Time") is .None
+}
+
+// Friday, 1 January 2027, 10:30 in India
+priv fn new_year() -> Now { Now { day: day_number(2027, 1, 1), minute: 630, offset: 330 } }
+
+priv fn date_of(text: str) -> str {
+    match answer_date(text, new_year()) { .Some(a) => a.text.clone(), .None => "nothing" }
+}
+
+test "days are counted" {
+    assert day_number(1970, 1, 1) == 0
+    assert day_number(2000, 3, 1) == 11017
+    for n in [-800000i64, -1i64, 0i64, 59i64, 11016i64, 20819i64, 900000i64] {
+        let d = day_at(n)
+        assert day_number(d.y, d.m, d.d) == n
+    }
+    assert long_day(day_number(2027, 1, 1)) == "Friday, 1 January 2027"
+    assert long_day(day_number(2024, 2, 29)) == "Thursday, 29 February 2024"
+}
+
+test "questions about dates" {
+    assert date_of("days until 25 dec") == "358 days"
+    assert date_of("days until christmas") == "358 days"
+    assert date_of("how many days until 25 december 2027?") == "358 days"
+    assert date_of("days till dec 25") == "358 days"
+    assert date_of("days until 1st of march") == "59 days"
+    assert date_of("weeks until 25 dec") == "51 weeks 1 day"
+    assert date_of("days since 15 august 1947") == "28,994 days"
+    assert date_of("days since 25 dec") == "7 days"
+    assert date_of("how long until 2 jan") == "1 day"
+    assert date_of("days between 1 jan and 15 feb") == "45 days"
+    assert date_of("days from 1/1/2027 to 31/1/2027") == "30 days"
+    assert date_of("30 days from today") == "Sunday, 31 January 2027"
+    assert date_of("3 months from now") == "Thursday, 1 April 2027"
+    assert date_of("in 2 weeks") == "Friday, 15 January 2027"
+    assert date_of("10 days ago") == "Tuesday, 22 December 2026"
+    assert date_of("today + 45 days") == "Monday, 15 February 2027"
+    assert date_of("31 jan 2027 + 1 month") == "Sunday, 28 February 2027"
+    assert date_of("2 weeks before 25 dec") == "Saturday, 11 December 2027"
+    assert date_of("what day is 15 august 2027") == "Sunday, 15 August 2027"
+    assert date_of("next friday") == "Friday, 8 January 2027"
+    assert date_of("next monday") == "Monday, 4 January 2027"
+    assert date_of("last friday") == "Friday, 25 December 2026"
+    assert date_of("tomorrow") == "Saturday, 2 January 2027"
+    assert date_of("today") == "Friday, 1 January 2027"
+    assert date_of("25/12/2027") == "Saturday, 25 December 2027"
+    assert date_of("2027-12-25") == "Saturday, 25 December 2027"
+    assert date_of("25 dec 2027") == "Saturday, 25 December 2027"
+    let american = Now { day: day_number(2027, 1, 1), day_first: false }
+    match answer_date("12/25/2027", american) { .Some(a) => assert a.text == "Saturday, 25 December 2027", .None => assert false }
+    match answer_date("3/4/2027", american) { .Some(a) => assert a.text == "Thursday, 4 March 2027", .None => assert false }
+    match answer_date("2027-12-25", new_year()) { .Some(a) => assert a.late, .None => assert false }
+}
+
+test "other texts are no dates" {
+    for t in ["may", "friday", "dec", "12-3", "1.2.3", "2027", "report 2027", "30/2/2027", "days", "days until", "days of thunder", "version 1.2.2027.4", "march of the penguins", "10 km", "month", "31 april 2027", "a"] { assert answer_date(t, new_year()) is .None }
+}
+
+priv fn time_of(text: str) -> str {
+    match ask_time(text) {
+        .None => "nothing"
+        .Some(ask) => {
+            // As it is on 1 January.
+            let offsets = [("", 330i64), ("Tokyo Standard Time", 540i64), ("Eastern Standard Time", -300i64), ("GMT Standard Time", 0i64), ("India Standard Time", 330i64)]
+            let from: i64 = 9999
+            let to: i64 = 9999
+            for (zone, minutes) in offsets {
+                if zone == zone_of(ask.from) { from = minutes }
+                if zone == zone_of(ask.to) { to = minutes }
+            }
+            let a = answer_time(ask, new_year(), from, to)
+            "${a.text} / ${a.detail}"
+        }
+    }
+}
+
+test "the time elsewhere" {
+    assert time_of("time in tokyo") == "2:00 PM, Friday, 1 January 2027 / Japan  ·  3 hours 30 minutes ahead"
+    assert time_of("tokyo time") == "2:00 PM, Friday, 1 January 2027 / Japan  ·  3 hours 30 minutes ahead"
+    assert time_of("what time is it in new york?") == "12:00 AM, Friday, 1 January 2027 / New York  ·  10 hours 30 minutes behind"
+    assert time_of("5pm est in ist") == "3:30 AM the next day / India  ·  5:00 PM in New York"
+    assert time_of("5 pm est") == "3:30 AM the next day / Here  ·  5:00 PM in New York"
+    assert time_of("5:30 pm in london") == "12:00 PM / the UK  ·  5:30 PM here"
+    assert time_of("17:30 to london time") == "12:00 PM / the UK  ·  5:30 PM here"
+    assert time_of("noon in tokyo") == "3:30 PM / Japan  ·  12:00 PM here"
+    assert time_of("time in india") == "10:30 AM, Friday, 1 January 2027 / India  ·  the same as here"
+    for t in ["time", "time machine", "5 pm", "time in a bottle", "5 est", "summer time", "25:00 in tokyo", "13pm est", "5pm meeting", "10 km in tokyo"] { assert ask_time(t) is .None }
+}
+
+priv fn site_of(text: str) -> str {
+    match site_in(text) { .Some(l) => l.address.clone(), .None => "nothing" }
+}
+
+priv fn search_of(text: str) -> str {
+    match search_link(text) { .Some(l) => "${l.name} > ${l.address}", .None => "nothing" }
+}
+
+test "addresses of sites" {
+    assert site_of("github.com") == "https://github.com"
+    assert site_of("www.google.co.in") == "https://www.google.co.in"
+    assert site_of("http://example.com/a?b=c") == "http://example.com/a?b=c"
+    assert site_of("GitHub.com/anomalyco") == "https://GitHub.com/anomalyco"
+    assert site_of("localhost:3000") == "http://localhost:3000"
+    assert site_of("zoho.in") == "https://zoho.in"
+    for t in ["report.pdf", "main.py", "a b.com", "readme", "readme.md", "C:\\a.com", ".com", "a..com", "me@site.com", "notes.txt", "1.5", "index.html", "file:///c:/a.com", "javascript:alert(1)", "localhostfile"] { assert site_in(t) is .None }
+}
+
+test "searches in the browser" {
+    assert search_of("blue whale") == "Search the web for blue whale > https://www.google.com/search?q=blue+whale"
+    assert search_of("youtube lofi beats") == "Search YouTube for lofi beats > https://www.youtube.com/results?search_query=lofi+beats"
+    assert search_of("Define Ubiquitous") == "Look up the meaning of Ubiquitous > https://www.google.com/search?q=define+Ubiquitous"
+    assert search_of("ubiquitous meaning") == "Look up the meaning of ubiquitous > https://www.google.com/search?q=define+ubiquitous"
+    assert search_of("weather in pune") == "Weather in pune > https://www.google.com/search?q=weather+in+pune"
+    assert search_of("a&b=c \"d\"") == "Search the web for a&b=c \"d\" > https://www.google.com/search?q=a%26b%3Dc+%22d%22"
+    assert search_of("youtube") == "Search the web for youtube > https://www.google.com/search?q=youtube"
+    assert search_of("  ") == "nothing"
+}
+
+priv fn deed_of(text: str) -> str {
+    let q = index.Query.parse(text)
+    for c in COMMANDS { if c.level(q) is .Some(_) { return c.name.clone() } }
+    "nothing"
+}
+
+test "commands are found by name" {
+    assert deed_of("lock") == "Lock"
+    assert deed_of("shutdown") == "Shut down"
+    assert deed_of("shut down") == "Shut down"
+    assert deed_of("reboot") == "Restart"
+    assert deed_of("empty recycle bin") == "Empty Recycle Bin"
+    assert deed_of("log out") == "Sign out"
+    assert deed_of("empty bin") == "Empty Recycle Bin"
+    assert deed_of("restart") == "Restart"
+    assert deed_of("sh") == "nothing"
+    assert deed_of("block") == "nothing"
+}
+
+test "what closes or deletes something asks first" {
+    for c in COMMANDS { assert c.ask.is_empty() == (c.deed == .Lock || c.deed == .Sleep) }
+    let full = index.Query.parse("shutdown")
+    let part = index.Query.parse("shut")
+    for c in COMMANDS {
+        if c.deed != .ShutDown { continue }
+        assert (c.level(full) ?? 9) == 0
+        assert (c.level(part) ?? 9) > 0
+    }
+}

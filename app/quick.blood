@@ -1,5 +1,5 @@
 /// Quick search: a window that opens over everything with a shortcut and finds programs, files,
-/// folders and settings, and works out sums. This file decides what is in it and what its keys do.
+/// folders and settings, and answers small questions. This file decides what is in it and what its keys do.
 namespace app
 
 /// What a row of quick search stands for.
@@ -10,6 +10,12 @@ pub enum Find {
     /// A page of Windows' settings.
     Page(Vec<u8>)
     Answer(str)
+    /// An address for the browser.
+    Link(str)
+    /// Something the PC does.
+    Deed(model.Deed)
+    /// Only something to read.
+    Note
     /// Every file that was found, in the explorer window.
     All
 }
@@ -27,6 +33,13 @@ pub struct Quick {
     programs: Vec<Program> = []
     programs_at: u64 = 0
     recent: Vec<model.Recent> = []
+    habits: Habits = Habits {}
+    rates: Option<model.Rates> = .None
+    /// When the rates were fetched, and when they were last asked for, by the clock of `perf`.
+    rates_at: u64 = 0
+    rates_asked: u64 = 0
+    /// They are on their way.
+    rates_coming: bool = false
     /// What the rows stand for.
     finds: Vec<Find> = []
     /// The files found last, and what for, to look only among them when a letter is added.
@@ -45,11 +58,15 @@ const SHORTCUTS: [(u32, str); 3] = [(1, "Alt+Space"), (3, "Ctrl+Alt+Space"), (6,
 
 const TRY_EVERY: u64 = 3000 * MS
 const PROGRAMS_EVERY: u64 = 300_000 * MS
+const RATES_AGAIN: u64 = 20_000 * MS
 /// Files that are picked out, and rows there are at most.
 const QUICK_FILES: u64 = 40
 /// How many places a program is ahead of a file with a name that fits as well.
 const PROGRAM_LEAD: i64 = 35
 const PAGE_LEAD: i64 = 8
+/// Answers go above everything, or below it when the text may well be a name.
+const ANSWER_FIRST: i64 = -1000
+const ANSWER_LATE: i64 = 1000
 
 priv struct Pick { score: i64, find: Find, row: QuickRow }
 
@@ -63,9 +80,11 @@ priv fn time_now() -> u64 needs { winapi.Kernel } {
 }
 
 /// Where the list of what was opened is kept.
-priv fn recent_file() -> str needs { Sys } {
+priv fn recent_file() -> str needs { Sys } { own_file("recent.txt") }
+
+priv fn own_file(name: str) -> str needs { Sys } {
     let room: Vec<u16> = Vec.filled(1024, 0)
-    let _ = Sys.expand(winapi.wide(r"%LOCALAPPDATA%\Fast Explorer\recent.txt"), mut room, 1024)
+    let _ = Sys.expand(winapi.wide("%LOCALAPPDATA%\\Fast Explorer\\$name"), mut room, 1024)
     winapi.narrow(room)
 }
 
@@ -128,6 +147,27 @@ pub fn App.forget_gone(mut a: App, paths: Vec<Vec<u8>>) needs { Ui, Sys, winapi.
     if a.quick.open { a.fill_quick(true) }
 }
 
+/// The exchange rates have arrived, or can't be had.
+pub fn App.learn_rates(mut a: App, rates: Option<model.Rates>, at: u64) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
+    a.quick.rates_coming = false
+    if rates is .Some(_) {
+        a.quick.rates = rates.clone()
+        a.quick.rates_at = at
+    }
+    if a.quick.open { a.fill_quick(true) }
+}
+
+/// Sees to it that there are exchange rates of today. They are fetched only once somebody asks about
+/// money, and a failure isn't repeated with every letter.
+priv fn App.want_rates(mut a: App) needs { Sys, winapi.Kernel } {
+    if a.quick.rates_coming || a.quick.rates is .Some(_) && time_now() - a.quick.rates_at < RATES_LAST { return }
+    let now = std.perf.now_ns()
+    if a.quick.rates_asked != 0 && now - a.quick.rates_asked < RATES_AGAIN { return }
+    a.quick.rates_asked = now
+    a.quick.rates_coming = true
+    a.errands.push(Errand { lane: .Quick, job: .Rates { path: own_file("rates.txt") } })
+}
+
 /// An icon and type name that were wanted have arrived.
 pub fn App.quick_look(a: App, key: Vec<u8>, icon: i32, kind: str) needs { Ui } {
     if !a.quick.open { return }
@@ -151,6 +191,7 @@ pub fn App.open_quick(mut a: App) needs { Ui, Sys, Paint, winapi.Kernel, std.tas
     if !a.quick.made { return }
     a.quick.before = Ui.front()
     a.quick.open = true
+    a.quick.habits = read_habits()
     // What changed on disk in the meantime is read right after.
     a.names.next_look = 0
     a.read_programs()
@@ -260,11 +301,13 @@ priv fn App.fill_quick(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, 
         }
         a.put_view(move v)
         let count = a.pick_files(q, now, words, known, mut picks)
-        if model.work_out(text) is .Some(answer) {
-            // Something that could be a date is only a sum when nothing else fits.
-            let score: i64 = if model.looks_like_date(text) { 1000 } else { -1000 }
-            picks.push(Pick { score, find: .Answer(answer.clone()), row: QuickRow { name: model.bytes_of("= $answer"), detail: model.bytes_of(text.trim()), kind: "Sum", glyph: 0xE8EF, act: "Copy the answer" } })
-        }
+        a.pick_answers(text, mut picks)
+        for c in model.COMMANDS { if c.level(q) is .Some(level) { picks.push(Pick { score: if level == 0 { -PROGRAM_LEAD } else { level.to_i64() * 10 - PAGE_LEAD }, find: .Deed(c.deed), row: QuickRow { name: model.bytes_of(c.name), detail: [], kind: "Action", glyph: c.glyph, marks: index.marks_of(model.bytes_of(c.name), words), act: "Do it" } }) } }
+        let site = model.site_in(text)
+        if site is .Some(l) { picks.push(Pick { score: if l.first { ANSWER_FIRST } else { ANSWER_LATE }, find: .Link(l.address.clone()), row: link_row(l) }) }
+        let search = model.search_link(text)
+        // Below names that begin with the same words.
+        if search is .Some(l) { if l.first { picks.push(Pick { score: 25, find: .Link(l.address.clone()), row: link_row(l) }) } }
         // Rows that fit as well stay in the order they were found in.
         picks.sort_by { x, y => x.score.cmp(y.score) }
         picks.truncate(QUICK_FILES)
@@ -272,6 +315,8 @@ priv fn App.fill_quick(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, 
             let all = "Show all ${count_text(count)} ${if count == 1 { "file" } else { "files" }} in Fast Explorer"
             picks.push(Pick { score: 0, find: .All, row: QuickRow { name: model.bytes_of(all), detail: [], kind: "", glyph: 0xE8FD, act: "Show all" } })
         }
+        // The web comes last. A path isn't something to look up.
+        if search is .Some(l) { if !l.first && site is .None && !model.bytes_of(text).contains(92) { picks.push(Pick { score: 0, find: .Link(l.address.clone()), row: link_row(l) }) } }
         let tenths = (std.perf.now_ns() - begun) / 100_000
         note = if a.names.ready() { "${count_text(count)} ${if count == 1 { "file" } else { "files" }} in ${tenths / 10}.${tenths % 10} ms" } else { "The file index isn't ready" }
         if picks.len() == 0 { message = "Nothing found" }
@@ -296,6 +341,44 @@ priv fn App.fill_quick(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, 
     std.hot.box_put<QuickView>(a.q.quick, move shown)
     a.fit_quick()
 }
+
+/// Adds the answers to what was typed when it is a question.
+priv fn App.pick_answers(mut a: App, text: str, mut picks: Vec<Pick>) needs { Sys, winapi.Kernel } {
+    let answers: Vec<model.Answer> = []
+    if model.convert_units(text) is .Some(one) { answers.push(one.clone()) }
+    match model.convert_money(text, a.quick.rates, a.quick.habits.home) {
+        .No => {}
+        .Answers(list) => {
+            a.want_rates()
+            for one in list { answers.push(one.clone()) }
+        }
+        .NeedsRates => {
+            a.want_rates()
+            let (name, detail) = if a.quick.rates_coming { ("Getting the exchange rates\u{2026}", "") } else { ("The exchange rates can't be reached", "Check the internet connection, then type the question again") }
+            picks.push(Pick { score: ANSWER_FIRST, find: .Note, row: QuickRow { name: model.bytes_of(name), detail: model.bytes_of(detail), kind: "Money", glyph: 0xE825, act: "" } })
+        }
+    }
+    let now = now_here(a.quick.habits)
+    let dated = false
+    if model.answer_date(text, now) is .Some(one) {
+        dated = true
+        answers.push(one.clone())
+    }
+    if time_answer(text, now) is .Some(one) { answers.push(one.clone()) }
+    if !dated { if model.work_out(text) is .Some(one) {
+        let sum = one.clone()
+        // Something that could be a date is only a sum when nothing else fits.
+        sum.late = model.looks_like_date(text)
+        answers.push(move sum)
+    } }
+    for one in answers {
+        let glyph: u32 = match one.kind { "Date" => 0xE787, "Time" => 0xE823, "Money" => 0xE825, "Units" => 0xECC6, _ => 0xE8EF }
+        let name = if one.kind == "Date" || one.kind == "Time" { one.text.clone() } else { "= ${one.text}" }
+        picks.push(Pick { score: if one.late { ANSWER_LATE } else { ANSWER_FIRST }, find: .Answer(one.copy.clone()), row: QuickRow { name: model.bytes_of(name), detail: model.bytes_of(one.detail), kind: one.kind.clone(), glyph, act: "Copy the answer" } })
+    }
+}
+
+priv fn link_row(l: model.Link) -> QuickRow { QuickRow { name: model.bytes_of(l.name), detail: model.bytes_of(l.detail), kind: "Web", glyph: 0xE774, act: "Open the browser" } }
 
 /// A program is ahead only when what was typed starts a word in its name.
 priv fn lead_of(lead: i64, level: u32) -> i64 { if level < 4 { lead } else { 0 } }
@@ -508,6 +591,18 @@ priv fn App.open_find(mut a: App, place: bool) needs { Ui, Sys, winapi.Kernel, s
             a.close_quick(true)
             return
         }
+        .Link(address) => a.open_path(model.bytes_of(address), [])
+        .Deed(deed) => {
+            a.close_quick(false)
+            for c in model.COMMANDS {
+                if c.deed != deed || c.ask.is_empty() { continue }
+                // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST, IDYES
+                if Ui.message_box(0, winapi.wide(c.ask), winapi.wide(c.name), 0x5_0124) != 6 { return }
+            }
+            a.errands.push(Errand { lane: .Shell, job: .Deed(deed) })
+            return
+        }
+        .Note => return
         .All => {
             a.bring_up([])
             a.set_scope(SCOPE_ALL)
@@ -533,7 +628,7 @@ priv fn App.show_in_folder(mut a: App, path: Vec<u8>) needs { Ui, Sys } {
 /// Puts the path of the marked row, or an answer, on the clipboard.
 priv fn App.copy_find(mut a: App) needs { Ui, Sys } {
     let .Some(find) = a.marked_find() else { return }
-    let text: Vec<u8> = match move find { .File(p) => move p, .Folder(p) => move p, .Answer(s) => model.bytes_of(s), _ => [] }
+    let text: Vec<u8> = match move find { .File(p) => move p, .Folder(p) => move p, .Answer(s) => model.bytes_of(s), .Link(s) => model.bytes_of(s), _ => [] }
     if text.len() == 0 { return }
     a.copy_text(text)
     a.close_quick(true)

@@ -22,6 +22,10 @@ pub enum Job {
     Keep { path: str, data: Vec<u8> }
     /// Looks whether files still exist.
     Check { paths: Vec<Vec<u8>> }
+    /// Reads the exchange rates, and fetches them when they are old.
+    Rates { path: str }
+    /// Locks the PC, turns it off and so on.
+    Deed(model.Deed)
 }
 
 pub enum News {
@@ -39,6 +43,9 @@ pub enum News {
     Recalled { data: Vec<u8> }
     /// The files that don't exist any more.
     Gone { paths: Vec<Vec<u8>> }
+    /// Exchange rates and when they were fetched.
+    Rates { rates: model.Rates, at: u64 }
+    NoRates
     Operated { op: Op, outcome: Outcome, undoing: bool }
 }
 
@@ -147,7 +154,7 @@ pub fn tell(desk: Desk, news: std.sync.Channel<News>, move item: News) needs { S
 }
 
 /// Runs until its channel is closed.
-pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.Unsafe, Sys, Com, winapi.Kernel, std.sys.Fs } {
+pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) needs { std.Unsafe, Sys, Net, Com, winapi.Kernel, std.sys.Fs } {
     // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
     let _ = Sys.com_start(0, 6)
     loop {
@@ -159,7 +166,7 @@ pub fn work(desk: Desk, jobs: std.sync.Channel<Job>, news: std.sync.Channel<News
     Sys.com_stop()
 }
 
-priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { std.Unsafe, Sys, Com, winapi.Kernel, std.sys.Fs } {
+priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { std.Unsafe, Sys, Net, Com, winapi.Kernel, std.sys.Fs } {
     match move j {
         .List { serial, path, order, hidden, system } => {
             let begun = std.perf.now_ns()
@@ -200,14 +207,9 @@ priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { st
         .Recall { path } => {
             match try winapi.read_file(path, 1024 * 1024) { .Ok(data) => tell(desk, news, .Recalled { data: data.clone() }), .Err(_) => {} }
         }
-        .Keep { path, data } => {
-            // The folder may be new. A new file first, so that a crash can't leave half of one.
-            let folder = model.parent(model.bytes_of(path)) ?? []
-            let _ = winapi.Kernel.create_directory(wide_name(folder), 0)
-            let fresh = "$path.new"
-            let written = try winapi.write_file(fresh, data)
-            if written is .Ok(_) { let _ = try winapi.replace_file(fresh, path) }
-        }
+        .Keep { path, data } => keep_file(path, data)
+        .Rates { path } => get_rates(desk, news, path)
+        .Deed(deed) => do_deed(desk, news, deed)
         .Check { paths } => {
             let gone: Vec<Vec<u8>> = []
             for p in paths {
@@ -219,6 +221,16 @@ priv fn do_job(desk: Desk, news: std.sync.Channel<News>, move j: Job) needs { st
             if gone.len() > 0 { tell(desk, news, .Gone { paths: move gone }) }
         }
     }
+}
+
+/// Writes a small file of this program's own.
+pub fn keep_file(path: str, data: [u8]) needs { winapi.Kernel } {
+    // The folder may be new. A new file first, so that a crash can't leave half of one.
+    let folder = model.parent(model.bytes_of(path)) ?? []
+    let _ = winapi.Kernel.create_directory(wide_name(folder), 0)
+    let fresh = "$path.new"
+    let written = try winapi.write_file(fresh, data)
+    if written is .Ok(_) { let _ = try winapi.replace_file(fresh, path) }
 }
 
 priv fn open_file(desk: Desk, news: std.sync.Channel<News>, path: Vec<u8>, place: Vec<u8>, verb: str) needs { Sys, winapi.Kernel } {

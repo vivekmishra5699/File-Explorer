@@ -1,0 +1,130 @@
+/// Currencies and their exchange rates.
+namespace model
+
+/// `names` are in lower case with `|` between them.
+pub struct Coin { code: str, one: str, many: str, names: str }
+
+pub const COINS: [Coin; 52] = [
+    Coin { code: "USD", one: "US dollar", many: "US dollars", names: "usd|$|us$|dollar|dollars|us dollar|us dollars|american dollar|american dollars|buck|bucks" }
+    Coin { code: "EUR", one: "euro", many: "euros", names: "eur|€|euro|euros" }
+    Coin { code: "GBP", one: "British pound", many: "British pounds", names: "gbp|£|pound|pounds|quid|british pound|british pounds|pound sterling|pounds sterling|sterling" }
+    Coin { code: "INR", one: "Indian rupee", many: "Indian rupees", names: "inr|₹|rs|rs.|re|rupee|rupees|indian rupee|indian rupees|rupaye|rupay" }
+    Coin { code: "JPY", one: "Japanese yen", many: "Japanese yen", names: "jpy|¥|yen|japanese yen" }
+    Coin { code: "CNY", one: "Chinese yuan", many: "Chinese yuan", names: "cny|rmb|yuan|renminbi|chinese yuan" }
+    Coin { code: "AUD", one: "Australian dollar", many: "Australian dollars", names: "aud|a$|au$|australian dollar|australian dollars" }
+    Coin { code: "CAD", one: "Canadian dollar", many: "Canadian dollars", names: "cad|c$|ca$|canadian dollar|canadian dollars" }
+    Coin { code: "NZD", one: "New Zealand dollar", many: "New Zealand dollars", names: "nzd|nz$|new zealand dollar|new zealand dollars|kiwi dollar|kiwi dollars" }
+    Coin { code: "SGD", one: "Singapore dollar", many: "Singapore dollars", names: "sgd|s$|singapore dollar|singapore dollars" }
+    Coin { code: "HKD", one: "Hong Kong dollar", many: "Hong Kong dollars", names: "hkd|hk$|hong kong dollar|hong kong dollars" }
+    Coin { code: "TWD", one: "Taiwan dollar", many: "Taiwan dollars", names: "twd|nt$|taiwan dollar|taiwan dollars|new taiwan dollar|new taiwan dollars" }
+    Coin { code: "CHF", one: "Swiss franc", many: "Swiss francs", names: "chf|franc|francs|swiss franc|swiss francs" }
+    Coin { code: "AED", one: "UAE dirham", many: "UAE dirhams", names: "aed|dirham|dirhams|uae dirham|uae dirhams|dhs" }
+    Coin { code: "SAR", one: "Saudi riyal", many: "Saudi riyals", names: "sar|riyal|riyals|saudi riyal|saudi riyals" }
+    Coin { code: "QAR", one: "Qatari riyal", many: "Qatari riyals", names: "qar|qatari riyal|qatari riyals|qatar riyal|qatar riyals" }
+    Coin { code: "KWD", one: "Kuwaiti dinar", many: "Kuwaiti dinars", names: "kwd|dinar|dinars|kuwaiti dinar|kuwaiti dinars|kuwait dinar" }
+    Coin { code: "BHD", one: "Bahraini dinar", many: "Bahraini dinars", names: "bhd|bahraini dinar|bahraini dinars|bahrain dinar" }
+    Coin { code: "OMR", one: "Omani rial", many: "Omani rials", names: "omr|omani rial|omani rials|oman rial" }
+    Coin { code: "ILS", one: "Israeli shekel", many: "Israeli shekels", names: "ils|₪|shekel|shekels" }
+    Coin { code: "TRY", one: "Turkish lira", many: "Turkish lira", names: "try|₺|lira|liras|turkish lira" }
+    Coin { code: "RUB", one: "Russian ruble", many: "Russian rubles", names: "rub|₽|ruble|rubles|rouble|roubles|russian ruble|russian rubles" }
+    Coin { code: "UAH", one: "Ukrainian hryvnia", many: "Ukrainian hryvnias", names: "uah|₴|hryvnia|hryvnias" }
+    Coin { code: "PLN", one: "Polish zloty", many: "Polish zloty", names: "pln|zloty|zlotys|zł|polish zloty" }
+    Coin { code: "CZK", one: "Czech koruna", many: "Czech korunas", names: "czk|koruna|korunas|czech koruna|czech korunas" }
+    Coin { code: "HUF", one: "Hungarian forint", many: "Hungarian forints", names: "huf|forint|forints" }
+    Coin { code: "RON", one: "Romanian leu", many: "Romanian lei", names: "ron|leu|lei|romanian leu|romanian lei" }
+    Coin { code: "SEK", one: "Swedish krona", many: "Swedish kronor", names: "sek|krona|kronor|swedish krona|swedish kronor" }
+    Coin { code: "NOK", one: "Norwegian krone", many: "Norwegian kroner", names: "nok|norwegian krone|norwegian kroner" }
+    Coin { code: "DKK", one: "Danish krone", many: "Danish kroner", names: "dkk|krone|kroner|danish krone|danish kroner" }
+    Coin { code: "ISK", one: "Icelandic krona", many: "Icelandic kronur", names: "isk|icelandic krona" }
+    Coin { code: "KRW", one: "South Korean won", many: "South Korean won", names: "krw|₩|won|korean won|south korean won" }
+    Coin { code: "THB", one: "Thai baht", many: "Thai baht", names: "thb|฿|baht|thai baht" }
+    Coin { code: "MYR", one: "Malaysian ringgit", many: "Malaysian ringgit", names: "myr|rm|ringgit|ringgits|malaysian ringgit" }
+    Coin { code: "IDR", one: "Indonesian rupiah", many: "Indonesian rupiah", names: "idr|rupiah|rupiahs|indonesian rupiah" }
+    Coin { code: "PHP", one: "Philippine peso", many: "Philippine pesos", names: "php|₱|philippine peso|philippine pesos" }
+    Coin { code: "VND", one: "Vietnamese dong", many: "Vietnamese dong", names: "vnd|₫|vietnamese dong" }
+    Coin { code: "PKR", one: "Pakistani rupee", many: "Pakistani rupees", names: "pkr|pakistani rupee|pakistani rupees|pakistan rupee|pakistan rupees" }
+    Coin { code: "BDT", one: "Bangladeshi taka", many: "Bangladeshi taka", names: "bdt|৳|taka|takas|bangladeshi taka" }
+    Coin { code: "LKR", one: "Sri Lankan rupee", many: "Sri Lankan rupees", names: "lkr|sri lankan rupee|sri lankan rupees" }
+    Coin { code: "NPR", one: "Nepalese rupee", many: "Nepalese rupees", names: "npr|nepalese rupee|nepalese rupees|nepali rupee|nepali rupees" }
+    Coin { code: "ZAR", one: "South African rand", many: "South African rand", names: "zar|rand|rands|south african rand" }
+    Coin { code: "NGN", one: "Nigerian naira", many: "Nigerian naira", names: "ngn|₦|naira|nairas|nigerian naira" }
+    Coin { code: "KES", one: "Kenyan shilling", many: "Kenyan shillings", names: "kes|ksh|kenyan shilling|kenyan shillings" }
+    Coin { code: "EGP", one: "Egyptian pound", many: "Egyptian pounds", names: "egp|egyptian pound|egyptian pounds" }
+    Coin { code: "BRL", one: "Brazilian real", many: "Brazilian reais", names: "brl|r$|reais|brazilian real|brazilian reais" }
+    Coin { code: "MXN", one: "Mexican peso", many: "Mexican pesos", names: "mxn|mx$|peso|pesos|mexican peso|mexican pesos" }
+    Coin { code: "ARS", one: "Argentine peso", many: "Argentine pesos", names: "ars|argentine peso|argentine pesos" }
+    Coin { code: "CLP", one: "Chilean peso", many: "Chilean pesos", names: "clp|chilean peso|chilean pesos" }
+    Coin { code: "COP", one: "Colombian peso", many: "Colombian pesos", names: "cop|colombian peso|colombian pesos" }
+    Coin { code: "BTC", one: "bitcoin", many: "bitcoins", names: "btc|₿|bitcoin|bitcoins" }
+    Coin { code: "ETH", one: "ether", many: "ether", names: "eth|ether|ethereum" }
+]
+
+/// How much of every currency a US dollar was worth on `day`, such as `2026-12-31`.
+pub struct Rates { day: str = "", codes: Vec<Vec<u8>> = [], per_dollar: Vec<f64> = [] }
+
+/// `code` in capitals.
+pub fn Rates.of(r: Rates, code: [u8]) -> Option<f64> {
+    for i in 0..r.codes.len() { if r.codes[i].view_of() == code { return .Some(r.per_dollar[i]) } }
+    .None
+}
+
+/// Reads one of two lists: JSON with everything per US dollar, or the European Central Bank's with
+/// everything per euro. Nothing comes back when it isn't one of them.
+pub fn read_rates(data: [u8]) -> Option<Rates> {
+    let json = data.len() > 0 && data[0] == '{'
+    let r = Rates {}
+    if json {
+        r.day = after(data, b"\"date\":\"", 10) ?? ""
+        let at = place_of(data, b"\"usd\":{", 0) ?? data.len()
+        // "inr":89.75, over and over
+        while at < data.len() && data[at] != '}' {
+            if data[at] != '"' { at += 1; continue }
+            let from = at + 1
+            let to = from
+            while to < data.len() && data[to] != '"' { to += 1 }
+            if to + 1 >= data.len() { break }
+            // The first name is that of the list itself.
+            if data[to + 1] == ':' && to + 2 < data.len() && data[to + 2] != '{' { r.add(data[from..to], data, to + 2) }
+            at = to + 2
+        }
+    } else {
+        r.day = after(data, b"time='", 10) ?? ""
+        let at: u64 = 0
+        while place_of(data, b"currency='", at) is .Some(found) {
+            at = found + 10
+            if at + 20 > data.len() { break }
+            let rate = place_of(data, b"rate='", at) ?? data.len()
+            r.add(data[at..at + 3], data, rate + 6)
+        }
+        // Per euro so far.
+        let dollar = r.of(b"USD") ?? 0.0
+        if dollar <= 0.0 { return .None }
+        for v in mut r.per_dollar { v = v / dollar }
+        r.codes.push(b"EUR")
+        r.per_dollar.push(1.0 / dollar)
+    }
+    if r.day.len() != 10 || r.codes.len() < 20 || r.of(b"USD") is .None || r.of(b"EUR") is .None { return .None }
+    .Some(move r)
+}
+
+/// Takes in one rate when it makes sense. The number starts at `at`.
+priv fn Rates.add(mut r: Rates, code: [u8], data: [u8], at: u64) {
+    // Three letters are money; the longer ones are tokens nobody asks for.
+    if code.len() != 3 { return }
+    let to = at
+    while to < data.len() && to < at + 40 && (data[to] >= '0' && data[to] <= '9' || data[to] == '.' || data[to] == 'e' || data[to] == '-' || data[to] == '+') { to += 1 }
+    if to <= at { return }
+    let v = (try std.num.parse_f64(text_of(data[at..to]))).ok() ?? 0.0
+    if v <= 0.0 || v != v || v > 1.0e15 { return }
+    let capital: Vec<u8> = []
+    for b in code { capital.push(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    r.codes.push(move capital)
+    r.per_dollar.push(v)
+}
+
+/// The `n` letters that follow `what`.
+priv fn after(data: [u8], what: [u8], n: u64) -> Option<str> {
+    let at = (place_of(data, what, 0) ?? return .None) + what.len()
+    if at + n > data.len() { return .None }
+    .Some(text_of(data[at..at + n]))
+}

@@ -1,0 +1,300 @@
+/// Turns amounts into other units and other money: `10 km to miles`, `5 ft 6 in in cm`,
+/// `10 dollars in rupees`.
+namespace model
+
+/// The parts of a question that could be meant, best first: what there is, and what it should become.
+/// The second is empty when only an amount was typed.
+priv fn sides(q: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    // how many feet in a mile
+    let many = std.bytes.of_str("how many ")
+    if begins(q, many) {
+        for say in [" are there in ", " are in ", " is in ", " in ", " is ", " for ", " to "] {
+            let words = std.bytes.of_str(say)
+            if place_of(q, words, 0) is .Some(at) {
+                out.push((q[at + words.len()..q.len()].to_vec(), q[many.len()..at].to_vec()))
+                return out
+            }
+        }
+    }
+    let i = q.len()
+    while i > 0 {
+        i -= 1
+        for say in [" to ", " into ", " in ", " as ", " equals ", "->", "\u{2192}", "="] {
+            let words = std.bytes.of_str(say)
+            if i > 0 && i + words.len() < q.len() && q[i..i + words.len()] == words { out.push((trim_spaces(q[0..i]), trim_spaces(q[i + words.len()..q.len()]))) }
+        }
+    }
+    // Still being typed.
+    for say in [" to", " into", " in", " as", "->", " -"] {
+        let words = std.bytes.of_str(say)
+        if q.len() > words.len() && q[q.len() - words.len()..q.len()] == words { out.push((trim_spaces(q[0..q.len() - words.len()]), [])) }
+    }
+    out.push((q.to_vec(), []))
+    out
+}
+
+fn trim_spaces(text: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && text[from] == ' ' { from += 1 }
+    while to > from && text[to - 1] == ' ' { to -= 1 }
+    text[from..to].to_vec()
+}
+
+/// An amount at the start of a text and what comes after it. `plain` leaves a `k` for kelvins.
+priv fn amount_in(text: [u8], plain: bool) -> Option<(f64, Vec<u8>)> {
+    let r = Reader { text: text.to_vec(), plain }
+    let v = r.sum()
+    if r.bad || v != v || v > 1.0e300 || v < -1.0e300 { return .None }
+    .Some((v, trim_spaces(r.text[r.at..r.text.len()])))
+}
+
+// ---- units ----
+
+/// What a text such as `5 ft 6 in` can measure: units and how many of them.
+priv fn measures(text: [u8]) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    for plain in [false, true] {
+        let .Some((v, rest)) = amount_in(text, plain) else { continue }
+        if rest.len() > 2 && rest[0] == 0xC2 && rest[1] == 0xB0 { rest = trim_spaces(rest[2..rest.len()]) }
+        for i in 0..UNITS.len() { if is_named(UNITS[i].names, rest) && !(plain && UNITS[i].kind != HEAT) { out.push((i, v)) } }
+        if out.len() > 0 || plain { continue }
+        // The next number starts a smaller part.
+        let at: u64 = 0
+        while at < rest.len() && !is_digit(rest[at]) { at += 1 }
+        if at == 0 || at == rest.len() { continue }
+        let .Some(first) = unit_named(trim_spaces(rest[0..at])) else { continue }
+        let big = UNITS[first]
+        if big.kind == HEAT { continue }
+        let more = measures(rest[at..rest.len()])
+        // 5 ft 6
+        if more.len() == 0 && big.one == "foot" { if amount_in(rest[at..rest.len()], true) is .Some((n, left)) { if left.len() == 0 { out.push((first, v + n / 12.0)) } } }
+        for (i, n) in more {
+            if UNITS[i].kind == big.kind && UNITS[i].size < big.size {
+                out.push((first, v + n * UNITS[i].size / big.size))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The answer when units are asked for.
+pub fn convert_units(text: str) -> Option<Answer> {
+    for (from, typed_to) in sides(plain_question(text)) {
+        // °c
+        let to = if typed_to.len() > 2 && typed_to[0] == 0xC2 && typed_to[1] == 0xB0 { typed_to[2..typed_to.len()].to_vec() } else { typed_to.clone() }
+        let have = measures(from)
+        let typed = have.len() > 0
+        // "km to miles" asks about one.
+        if !typed && to.len() > 0 { for i in 0..UNITS.len() { if is_named(UNITS[i].names, from) { have.push((i, 1.0)) } } }
+        for (i, v) in have {
+            let u = UNITS[i]
+            if to.len() == 0 {
+                // A single letter is too little to go by.
+                if u.mate.is_empty() || !typed || !is_clear(from) { continue }
+                let .Some(mate) = unit_named(std.bytes.of_str(u.mate)) else { continue }
+                return .Some(converted(from, i, v, mate))
+            }
+            for j in 0..UNITS.len() { if UNITS[j].kind == u.kind && is_named(UNITS[j].names, to) { return .Some(converted(from, i, v, j)) } }
+            // "100 degrees in f"
+            if u.kind == ANGLE && u.size == 1.0 {
+                if unit_named(to) is .Some(j) { if UNITS[j].kind == HEAT { return .Some(converted(from, if UNITS[j].size == 1.0 && UNITS[j].shift == 0.0 { j + 1 } else { heat_unit() }, v, j)) } }
+            }
+        }
+        // The other unit is still being typed.
+        if to.len() == 0 || !typed { continue }
+        for (i, v) in have { for j in 0..UNITS.len() { if j != i && UNITS[j].kind == UNITS[i].kind && starts_name(UNITS[j].names, to) { return .Some(converted(from, i, v, j)) } } }
+    }
+    .None
+}
+
+/// Whether a number follows a unit, as in `5 ft 6 in`.
+priv fn unit_after(text: [u8]) -> bool {
+    let .Some((_, rest)) = amount_in(text, false) else { return false }
+    for b in rest { if is_digit(b) { return unit_named(rest) is .None } }
+    false
+}
+
+priv fn heat_unit() -> u64 { unit_named(b"c") ?? 0 }
+
+/// Whether the unit in an amount has more than one letter, or is a sign.
+priv fn is_clear(text: [u8]) -> bool {
+    let n = text.len()
+    n > 1 && (!is_letter(text[n - 1]) || is_letter(text[n - 2]))
+}
+
+priv fn converted(from: [u8], i: u64, v: f64, j: u64) -> Answer {
+    let a = UNITS[i]
+    let b = UNITS[j]
+    let x = (v * a.size + a.shift - b.shift) / b.size
+    // Nobody needs a hundredth of a degree.
+    let shown = if a.kind == HEAT { fixed_text(x, 2, 1) } else { amount_text(x, 1) }
+    let detail = "${amount_text(v, 1)} ${if v == 1.0 { a.one } else { a.many }}"
+    // 5 ft 6 in stays what it is.
+    if unit_after(from) { detail = text_of(from) }
+    if b.one == "foot" && a.one != "inch" && std.f64.abs(x) >= 1.0 && std.f64.abs(x) < 1000.0 {
+        let inches = std.f64.round(std.f64.abs(x) * 120.0) / 10.0
+        let feet = std.f64.floor(inches / 12.0)
+        detail = "$detail  ·  ${if x < 0.0 { "-" } else { "" }}${fixed_text(feet, 0, 0)} ft ${fixed_text(inches - feet * 12.0, 1, 0)} in"
+    }
+    Answer { text: "$shown ${if shown == "1" { b.one } else { b.many }}", copy: if a.kind == HEAT { fixed_text(x, 2, 0) } else { amount_text(x, 0) }, detail, kind: "Units" }
+}
+
+/// About six digits, but never fewer than there are in front of the point.
+fn amount_text(v: f64, group: u64) -> str {
+    let positive = std.f64.abs(v)
+    if positive >= 1.0e15 || positive > 0.0 && positive < 1.0e-9 { return number_text(v) }
+    let digits: u64 = 5
+    let size = positive
+    while size >= 10.0 && digits > 0 {
+        size = size / 10.0
+        digits -= 1
+    }
+    // The same number of digits for 0.0123 as for 1.23.
+    while size > 0.0 && size < 1.0 && digits < 15 {
+        size = size * 10.0
+        digits += 1
+    }
+    fixed_text(v, digits, group)
+}
+
+// ---- money ----
+
+/// What there is to say about an amount of money.
+pub enum Money {
+    /// It isn't about money.
+    No
+    /// It is, but the exchange rates are needed first.
+    NeedsRates
+    Answers(Vec<Answer>)
+}
+
+priv struct Sum { value: f64, coin: Vec<u8>, typed: bool }
+
+/// The currency with this name, or with this code when there is a rate for it.
+priv fn coin_named(word: [u8], rates: Option<Rates>) -> Option<Vec<u8>> {
+    for c in COINS { if is_named(c.names, word) { return .Some(std.bytes.of_str(c.code)) } }
+    if word.len() != 3 || !is_letter(word[0]) || !is_letter(word[1]) || !is_letter(word[2]) || unit_named(word) is .Some(_) { return .None }
+    let code = capitals(word)
+    match rates { .Some(r) => if r.of(code) is .Some(_) { .Some(code) } else { .None }, .None => .None }
+}
+
+fn capitals(word: [u8]) -> Vec<u8> { [if is_letter(b) { b - 32 } else { b } for b in word] }
+
+/// `10 dollars`, `$10`, `rs 500`, `usd 10`, `$5m`
+priv fn sum_in(text: [u8], rates: Option<Rates>) -> Option<Sum> {
+    // The longest name in front: "us$" before "us".
+    let best: u64 = 0
+    let front: Vec<u8> = []
+    for n in 1..text.len() + 1 {
+        if n > 24 { break }
+        if n < text.len() && is_letter(text[n - 1]) && is_letter(text[n]) { continue }
+        if coin_named(trim_spaces(text[0..n]), rates) is .Some(code) {
+            best = n
+            front = move code
+        }
+    }
+    if best > 0 {
+        let rest = trim_spaces(text[best..text.len()])
+        if rest.len() == 0 { return .Some(Sum { value: 1.0, coin: front, typed: false }) }
+        let (v, after) = amount_in(rest, false)?
+        if after == b"m" { return .Some(Sum { value: v * 1000000.0, coin: front, typed: true }) }
+        if after == b"b" { return .Some(Sum { value: v * 1000000000.0, coin: front, typed: true }) }
+        // $10 cad
+        if after.len() > 0 { front = coin_named(after, rates)? }
+        return .Some(Sum { value: v, coin: front, typed: true })
+    }
+    let (v, after) = amount_in(text, false)?
+    if after.len() == 0 { return .None }
+    .Some(Sum { value: v, coin: coin_named(after, rates)?, typed: true })
+}
+
+/// The answer when money is asked for. `home` is the code of the currency used here.
+pub fn convert_money(text: str, rates: Option<Rates>, home: [u8]) -> Money {
+    for (from, to) in sides(plain_question(text)) {
+        let .Some(sum) = sum_in(from, rates) else { continue }
+        let wanted: Vec<Vec<u8>> = []
+        if to.len() > 0 {
+            match coin_named(to, rates) {
+                .Some(code) => wanted.push(move code)
+                .None => {
+                    // It is still being typed, or it isn't money: "10 pounds to kg".
+                    if !sum.typed { continue }
+                    for c in COINS {
+                        if starts_name(c.names, to) {
+                            wanted.push(std.bytes.of_str(c.code))
+                            break
+                        }
+                    }
+                    if unit_named(to) is .Some(_) || wanted.len() == 0 && to.len() != 3 { continue }
+                }
+            }
+        } else if !sum.typed { continue }
+        // "10 dollars" and "10 dollars to usd" ask what that is in other money.
+        if wanted.len() == 0 || wanted[0] == sum.coin {
+            wanted.clear()
+            for code in [home.to_vec(), std.bytes.of_str("USD"), std.bytes.of_str("EUR"), std.bytes.of_str("GBP")] { if code != sum.coin && !wanted.contains(code) && wanted.len() < 3 { wanted.push(code.clone()) } }
+        }
+        let .Some(r) = rates else { return .NeedsRates }
+        let answers: Vec<Answer> = []
+        let have = r.of(sum.coin) ?? 0.0
+        for code in wanted {
+            let want = r.of(code) ?? 0.0
+            if have <= 0.0 || want <= 0.0 { continue }
+            let x = sum.value / have * want
+            answers.push(Answer { text: money_text(x, code), copy: coins_text(x, 0), detail: "${money_text(sum.value, sum.coin)}  ·  rate of ${day_text(r.day)}", kind: "Money" })
+        }
+        if answers.len() > 0 { return .Answers(move answers) }
+    }
+    .No
+}
+
+/// `938.43 Indian rupees`
+priv fn money_text(v: f64, code: [u8]) -> str {
+    let shown = coins_text(v, if code == b"INR" || code == b"PKR" || code == b"BDT" || code == b"NPR" { 2 } else { 1 })
+    for c in COINS { if std.bytes.of_str(c.code) == code { return "$shown ${if shown == "1" { c.one } else { c.many }}" } }
+    "$shown ${text_of(code)}"
+}
+
+/// Two digits after the point, or none for a whole amount, and more for a very small one.
+priv fn coins_text(v: f64, group: u64) -> str {
+    let positive = std.f64.abs(v)
+    if positive >= 1.0e15 { return number_text(v) }
+    if positive > 0.0 && positive < 0.1 { return amount_text(v, group) }
+    let text = exact_text(v, 2, group)
+    let b = std.bytes.of_str(text)
+    if b[b.len() - 1] == '0' && b[b.len() - 2] == '0' { text_of(b[0..b.len() - 3]) } else { text }
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+fn month_name(m: u64) -> str { if m >= 1 && m <= 12 { MONTHS[m - 1].clone() } else { "" } }
+
+/// `31 December 2026` for `2026-12-31`.
+priv fn day_text(day: str) -> str {
+    let b = std.bytes.of_str(day)
+    if b.len() != 10 || !is_digit(b[5]) || !is_digit(b[6]) || !is_digit(b[8]) || !is_digit(b[9]) { return day.clone() }
+    let m = (b[5] - '0').to_u64() * 10 + (b[6] - '0').to_u64()
+    let d = (b[8] - '0').to_u64() * 10 + (b[9] - '0').to_u64()
+    "$d ${month_name(m)} ${text_of(b[0..4])}"
+}
+
+/// The money of the only country in a time zone of Windows. Many PCs are set to "United States"
+/// wherever they are, but hardly any shows the wrong time.
+pub fn money_of_zone(zone: str) -> Option<str> {
+    for (name, code) in ZONE_MONEY { if name == zone { return .Some(code.clone()) } }
+    .None
+}
+
+priv const ZONE_MONEY: [(str, str); 39] = [
+    ("India Standard Time", "INR"), ("Pakistan Standard Time", "PKR"), ("Bangladesh Standard Time", "BDT"), ("Nepal Standard Time", "NPR"), ("Sri Lanka Standard Time", "LKR")
+    ("Tokyo Standard Time", "JPY"), ("Korea Standard Time", "KRW"), ("China Standard Time", "CNY"), ("Taipei Standard Time", "TWD"), ("Singapore Standard Time", "SGD")
+    ("GMT Standard Time", "GBP"), ("Romance Standard Time", "EUR"), ("W. Europe Standard Time", "EUR"), ("Turkey Standard Time", "TRY"), ("Russian Standard Time", "RUB")
+    ("Israel Standard Time", "ILS"), ("Egypt Standard Time", "EGP"), ("South Africa Standard Time", "ZAR"), ("AUS Eastern Standard Time", "AUD"), ("E. Australia Standard Time", "AUD")
+    ("W. Australia Standard Time", "AUD"), ("Cen. Australia Standard Time", "AUD"), ("AUS Central Standard Time", "AUD"), ("Tasmania Standard Time", "AUD"), ("New Zealand Standard Time", "NZD")
+    ("E. South America Standard Time", "BRL"), ("Argentina Standard Time", "ARS"), ("Pacific SA Standard Time", "CLP"), ("Central Standard Time (Mexico)", "MXN"), ("US Eastern Standard Time", "USD")
+    ("US Mountain Standard Time", "USD"), ("Alaskan Standard Time", "USD"), ("Hawaiian Standard Time", "USD"), ("Canada Central Standard Time", "CAD"), ("Newfoundland Standard Time", "CAD")
+    ("Atlantic Standard Time", "CAD"), ("Arabian Standard Time", "AED"), ("Arab Standard Time", "SAR"), ("Myanmar Standard Time", "MMK")
+]

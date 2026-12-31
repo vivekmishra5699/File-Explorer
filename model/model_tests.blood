@@ -108,7 +108,9 @@ test "results from several folders can be put together" {
     assert d.rows[0].size == 3
 }
 
-priv fn answer(text: str) -> str { work_out(text) ?? "nothing" }
+priv fn answer(text: str) -> str {
+    match work_out(text) { .Some(a) => a.text.clone(), .None => "nothing" }
+}
 
 test "sums are worked out" {
     assert answer("2+3*4") == "14"

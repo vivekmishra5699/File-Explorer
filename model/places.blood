@@ -1,0 +1,97 @@
+/// Places whose time can be asked for.
+namespace model
+
+pub const PLACES: [Place; 92] = [
+    Place { name: "UTC", names: "utc|gmt|zulu|greenwich", zone: "UTC" }
+    Place { name: "India", names: "india|ist|delhi|new delhi|mumbai|bombay|bangalore|bengaluru|chennai|kolkata|hyderabad|pune|jaipur|ahmedabad|lucknow|kochi", zone: "India Standard Time" }
+    Place { name: "Pakistan", names: "pakistan|karachi|lahore|islamabad|pkt", zone: "Pakistan Standard Time" }
+    Place { name: "Bangladesh", names: "bangladesh|dhaka", zone: "Bangladesh Standard Time" }
+    Place { name: "Nepal", names: "nepal|kathmandu", zone: "Nepal Standard Time" }
+    Place { name: "Sri Lanka", names: "sri lanka|colombo", zone: "Sri Lanka Standard Time" }
+    Place { name: "Bhutan", names: "bhutan|thimphu", zone: "Bangladesh Standard Time" }
+    Place { name: "Maldives", names: "maldives|male", zone: "West Asia Standard Time" }
+    Place { name: "Afghanistan", names: "afghanistan|kabul", zone: "Afghanistan Standard Time" }
+    Place { name: "Dubai", names: "dubai|uae|abu dhabi|sharjah|united arab emirates|gst", zone: "Arabian Standard Time" }
+    Place { name: "Oman", names: "oman|muscat", zone: "Arabian Standard Time" }
+    Place { name: "Saudi Arabia", names: "saudi arabia|saudi|riyadh|jeddah|mecca", zone: "Arab Standard Time" }
+    Place { name: "Qatar", names: "qatar|doha", zone: "Arab Standard Time" }
+    Place { name: "Kuwait", names: "kuwait|kuwait city", zone: "Arab Standard Time" }
+    Place { name: "Bahrain", names: "bahrain|manama", zone: "Arab Standard Time" }
+    Place { name: "Iran", names: "iran|tehran", zone: "Iran Standard Time" }
+    Place { name: "Iraq", names: "iraq|baghdad", zone: "Arabic Standard Time" }
+    Place { name: "Israel", names: "israel|jerusalem|tel aviv", zone: "Israel Standard Time" }
+    Place { name: "Turkey", names: "turkey|istanbul|ankara", zone: "Turkey Standard Time" }
+    Place { name: "Egypt", names: "egypt|cairo", zone: "Egypt Standard Time" }
+    Place { name: "Japan", names: "japan|tokyo|osaka|kyoto|jst", zone: "Tokyo Standard Time" }
+    Place { name: "South Korea", names: "korea|south korea|seoul|kst", zone: "Korea Standard Time" }
+    Place { name: "China", names: "china|beijing|shanghai|shenzhen|guangzhou", zone: "China Standard Time" }
+    Place { name: "Hong Kong", names: "hong kong|hkt|macau", zone: "China Standard Time" }
+    Place { name: "Taiwan", names: "taiwan|taipei", zone: "Taipei Standard Time" }
+    Place { name: "Singapore", names: "singapore|sgt", zone: "Singapore Standard Time" }
+    Place { name: "Malaysia", names: "malaysia|kuala lumpur", zone: "Singapore Standard Time" }
+    Place { name: "Philippines", names: "philippines|manila", zone: "Singapore Standard Time" }
+    Place { name: "Thailand", names: "thailand|bangkok", zone: "SE Asia Standard Time" }
+    Place { name: "Vietnam", names: "vietnam|hanoi|ho chi minh city|saigon", zone: "SE Asia Standard Time" }
+    Place { name: "Jakarta", names: "jakarta|indonesia", zone: "SE Asia Standard Time" }
+    Place { name: "Bali", names: "bali", zone: "Singapore Standard Time" }
+    Place { name: "Myanmar", names: "myanmar|yangon", zone: "Myanmar Standard Time" }
+    Place { name: "Sydney", names: "sydney|melbourne|australia|canberra|aest|aedt", zone: "AUS Eastern Standard Time" }
+    Place { name: "Brisbane", names: "brisbane|queensland", zone: "E. Australia Standard Time" }
+    Place { name: "Perth", names: "perth|awst", zone: "W. Australia Standard Time" }
+    Place { name: "Adelaide", names: "adelaide", zone: "Cen. Australia Standard Time" }
+    Place { name: "New Zealand", names: "new zealand|auckland|wellington|nzst|nzdt", zone: "New Zealand Standard Time" }
+    Place { name: "Fiji", names: "fiji", zone: "Fiji Standard Time" }
+    Place { name: "the UK", names: "uk|london|england|britain|united kingdom|scotland|edinburgh|manchester|wales|bst", zone: "GMT Standard Time" }
+    Place { name: "Ireland", names: "ireland|dublin", zone: "GMT Standard Time" }
+    Place { name: "Portugal", names: "portugal|lisbon", zone: "GMT Standard Time" }
+    Place { name: "Iceland", names: "iceland|reykjavik", zone: "Greenwich Standard Time" }
+    Place { name: "France", names: "france|paris", zone: "Romance Standard Time" }
+    Place { name: "Spain", names: "spain|madrid|barcelona", zone: "Romance Standard Time" }
+    Place { name: "Belgium", names: "belgium|brussels", zone: "Romance Standard Time" }
+    Place { name: "Denmark", names: "denmark|copenhagen", zone: "Romance Standard Time" }
+    Place { name: "Germany", names: "germany|berlin|munich|frankfurt|hamburg", zone: "W. Europe Standard Time" }
+    Place { name: "Central Europe", names: "cet|cest|europe", zone: "W. Europe Standard Time" }
+    Place { name: "Italy", names: "italy|rome|milan", zone: "W. Europe Standard Time" }
+    Place { name: "the Netherlands", names: "netherlands|holland|amsterdam", zone: "W. Europe Standard Time" }
+    Place { name: "Switzerland", names: "switzerland|zurich|geneva", zone: "W. Europe Standard Time" }
+    Place { name: "Austria", names: "austria|vienna", zone: "W. Europe Standard Time" }
+    Place { name: "Sweden", names: "sweden|stockholm", zone: "W. Europe Standard Time" }
+    Place { name: "Norway", names: "norway|oslo", zone: "W. Europe Standard Time" }
+    Place { name: "Poland", names: "poland|warsaw", zone: "Central European Standard Time" }
+    Place { name: "Czechia", names: "czechia|czech republic|prague", zone: "Central Europe Standard Time" }
+    Place { name: "Hungary", names: "hungary|budapest", zone: "Central Europe Standard Time" }
+    Place { name: "Greece", names: "greece|athens", zone: "GTB Standard Time" }
+    Place { name: "Romania", names: "romania|bucharest", zone: "GTB Standard Time" }
+    Place { name: "Finland", names: "finland|helsinki|eet|eest", zone: "FLE Standard Time" }
+    Place { name: "Ukraine", names: "ukraine|kyiv|kiev", zone: "FLE Standard Time" }
+    Place { name: "Moscow", names: "moscow|russia|msk|saint petersburg", zone: "Russian Standard Time" }
+    Place { name: "Nigeria", names: "nigeria|lagos|abuja", zone: "W. Central Africa Standard Time" }
+    Place { name: "Ghana", names: "ghana|accra", zone: "Greenwich Standard Time" }
+    Place { name: "Kenya", names: "kenya|nairobi", zone: "E. Africa Standard Time" }
+    Place { name: "Ethiopia", names: "ethiopia|addis ababa", zone: "E. Africa Standard Time" }
+    Place { name: "South Africa", names: "south africa|johannesburg|cape town|sast", zone: "South Africa Standard Time" }
+    Place { name: "Morocco", names: "morocco|casablanca", zone: "Morocco Standard Time" }
+    Place { name: "Mauritius", names: "mauritius", zone: "Mauritius Standard Time" }
+    Place { name: "New York", names: "new york|nyc|ny|est|edt|et|eastern|usa|us|america|united states|washington|washington dc|boston|miami|atlanta|florida|philadelphia", zone: "Eastern Standard Time" }
+    Place { name: "Toronto", names: "toronto|canada|ottawa|montreal", zone: "Eastern Standard Time" }
+    Place { name: "Chicago", names: "chicago|cst|cdt|ct|central|dallas|houston|austin|texas", zone: "Central Standard Time" }
+    Place { name: "Denver", names: "denver|mst|mdt|mt|mountain|colorado", zone: "Mountain Standard Time" }
+    Place { name: "Phoenix", names: "phoenix|arizona", zone: "US Mountain Standard Time" }
+    Place { name: "Los Angeles", names: "los angeles|la|pst|pdt|pt|pacific|california|san francisco|sf|seattle|san diego|las vegas|silicon valley", zone: "Pacific Standard Time" }
+    Place { name: "Vancouver", names: "vancouver", zone: "Pacific Standard Time" }
+    Place { name: "Calgary", names: "calgary|edmonton", zone: "Mountain Standard Time" }
+    Place { name: "Halifax", names: "halifax|ast", zone: "Atlantic Standard Time" }
+    Place { name: "Alaska", names: "alaska|anchorage", zone: "Alaskan Standard Time" }
+    Place { name: "Hawaii", names: "hawaii|honolulu|hst", zone: "Hawaiian Standard Time" }
+    Place { name: "Mexico", names: "mexico|mexico city", zone: "Central Standard Time (Mexico)" }
+    Place { name: "Brazil", names: "brazil|sao paulo|rio|rio de janeiro|brasilia", zone: "E. South America Standard Time" }
+    Place { name: "Argentina", names: "argentina|buenos aires", zone: "Argentina Standard Time" }
+    Place { name: "Chile", names: "chile|santiago", zone: "Pacific SA Standard Time" }
+    Place { name: "Colombia", names: "colombia|bogota", zone: "SA Pacific Standard Time" }
+    Place { name: "Peru", names: "peru|lima", zone: "SA Pacific Standard Time" }
+    Place { name: "Venezuela", names: "venezuela|caracas", zone: "Venezuela Standard Time" }
+    Place { name: "Cuba", names: "cuba|havana", zone: "Cuba Standard Time" }
+    Place { name: "Kazakhstan", names: "kazakhstan|almaty|astana", zone: "Qyzylorda Standard Time" }
+    Place { name: "Uzbekistan", names: "uzbekistan|tashkent", zone: "West Asia Standard Time" }
+    Place { name: "Georgia", names: "tbilisi", zone: "Georgian Standard Time" }
+]

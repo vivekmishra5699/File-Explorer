@@ -39,10 +39,13 @@ Package {
             "GdipCreatePath", "GdipAddPathArcI", "GdipClosePathFigure", "GdipDeletePath", "GdipCreateSolidFill",
             "GdipDeleteBrush", "GdipFillPath", "fx_quick", "RegisterHotKey", "GetForegroundWindow", "SetForegroundWindow",
             "AllowSetForegroundWindow", "MonitorFromPoint", "GetMonitorInfoW", "RegisterWindowMessageW", "FindWindowW",
-            "SendMessageTimeoutW", "Shell_NotifyIconW", "RegDeleteKeyValueW", "CreateMutexW", "@indirect",
+            "SendMessageTimeoutW", "Shell_NotifyIconW", "RegDeleteKeyValueW", "CreateMutexW", "@indirect", "GetLocaleInfoEx",
+            "LockWorkStation", "SetSuspendState", "SHEmptyRecycleBinW", "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect",
+            "WinHttpOpenRequest", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpReadData",
+            "WinHttpCloseHandle",
         ]
         windows: Link {
-            libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32", "dwmapi", "gdiplus"]
+            libs: ["user32", "kernel32", "gdi32", "ole32", "shell32", "shlwapi", "uxtheme", "advapi32", "dwmapi", "gdiplus", "powrprof", "winhttp"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

@@ -380,6 +380,12 @@ pub shareable extern service Sys {
     fn registry_set_text(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr text: [u16], n: u32) -> i32 = "RegSetKeyValueW"
     fn registry_has(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, out: u64, len: u64) -> i32 = "RegGetValueW"
     fn registry_drop(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    /// Text or other data; `flags` say what it has to be.
+    fn registry_text(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut out: [u16], mut len: u32) -> i32 = "RegGetValueW"
+    fn region_text(locale: u64, what: u32, @ptr mut out: [u16], room: i32) -> i32 = "GetLocaleInfoEx"
+    fn lock() -> i32 = "LockWorkStation"
+    fn suspend(hibernate: u8, force: u8, no_wake: u8) -> u8 = "SetSuspendState"
+    fn empty_bin(h: u64, root: u64, flags: u32) -> i32 = "SHEmptyRecycleBinW"
     fn mutex(security: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
     fn com_start(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
     fn com_stop() = "CoUninitialize"

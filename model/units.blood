@@ -1,0 +1,197 @@
+/// Units that quick search converts, with the names people type for them.
+namespace model
+
+pub const LENGTH: u8 = 1
+pub const WEIGHT: u8 = 2
+pub const HEAT: u8 = 3
+pub const VOLUME: u8 = 4
+pub const AREA: u8 = 5
+pub const SPEED: u8 = 6
+pub const TIME: u8 = 7
+pub const DATA: u8 = 8
+pub const DATA_RATE: u8 = 9
+pub const ENERGY: u8 = 10
+pub const POWER: u8 = 11
+pub const PRESSURE: u8 = 12
+pub const ANGLE: u8 = 13
+pub const FUEL: u8 = 14
+
+/// `size` is how many of the kind's basic unit one of these is, and `shift` what comes on top, which
+/// only temperatures have. `names` are in lower case with `|` between them. `mate` is what an amount
+/// without another unit is turned into, or empty when it isn't clear enough to be meant as one.
+pub struct Unit { kind: u8, size: f64, shift: f64 = 0.0, one: str, many: str, names: str, mate: str = "" }
+
+pub const UNITS: [Unit; 111] = [
+    Unit { kind: LENGTH, size: 0.000000001, one: "nanometer", many: "nanometers", names: "nm|nanometer|nanometers|nanometre|nanometres" }
+    Unit { kind: LENGTH, size: 0.000001, one: "micrometer", many: "micrometers", names: "um|µm|μm|micron|microns|micrometer|micrometers|micrometre|micrometres" }
+    Unit { kind: LENGTH, size: 0.001, one: "millimeter", many: "millimeters", names: "mm|millimeter|millimeters|millimetre|millimetres", mate: "in" }
+    Unit { kind: LENGTH, size: 0.01, one: "centimeter", many: "centimeters", names: "cm|cms|centimeter|centimeters|centimetre|centimetres", mate: "in" }
+    Unit { kind: LENGTH, size: 1.0, one: "meter", many: "meters", names: "m|meter|meters|metre|metres|mtr|mtrs", mate: "ft" }
+    Unit { kind: LENGTH, size: 1000.0, one: "kilometer", many: "kilometers", names: "km|kms|kilometer|kilometers|kilometre|kilometres", mate: "mi" }
+    Unit { kind: LENGTH, size: 0.0254, one: "inch", many: "inches", names: "in|inch|inches|\"|″", mate: "cm" }
+    Unit { kind: LENGTH, size: 0.3048, one: "foot", many: "feet", names: "ft|foot|feet|'|′", mate: "m" }
+    Unit { kind: LENGTH, size: 0.9144, one: "yard", many: "yards", names: "yd|yds|yard|yards", mate: "m" }
+    Unit { kind: LENGTH, size: 1609.344, one: "mile", many: "miles", names: "mi|mile|miles", mate: "km" }
+    Unit { kind: LENGTH, size: 1852.0, one: "nautical mile", many: "nautical miles", names: "nmi|nautical mile|nautical miles", mate: "km" }
+    Unit { kind: LENGTH, size: 9460730472580800.0, one: "light-year", many: "light-years", names: "ly|light year|light years|light-year|light-years|lightyear|lightyears", mate: "km" }
+
+    Unit { kind: WEIGHT, size: 0.000000001, one: "microgram", many: "micrograms", names: "ug|µg|μg|mcg|microgram|micrograms" }
+    Unit { kind: WEIGHT, size: 0.000001, one: "milligram", many: "milligrams", names: "mg|milligram|milligrams|milligramme|milligrammes" }
+    Unit { kind: WEIGHT, size: 0.001, one: "gram", many: "grams", names: "g|gm|gms|gram|grams|gramme|grammes", mate: "oz" }
+    Unit { kind: WEIGHT, size: 1.0, one: "kilogram", many: "kilograms", names: "kg|kgs|kilo|kilos|kilogram|kilograms|kilogramme|kilogrammes", mate: "lb" }
+    Unit { kind: WEIGHT, size: 100.0, one: "quintal", many: "quintals", names: "quintal|quintals", mate: "kg" }
+    Unit { kind: WEIGHT, size: 1000.0, one: "tonne", many: "tonnes", names: "t|tonne|tonnes|metric ton|metric tons|ton|tons", mate: "lb" }
+    Unit { kind: WEIGHT, size: 907.18474, one: "US ton", many: "US tons", names: "us ton|us tons|short ton|short tons", mate: "kg" }
+    Unit { kind: WEIGHT, size: 0.028349523125, one: "ounce", many: "ounces", names: "oz|ounce|ounces", mate: "g" }
+    Unit { kind: WEIGHT, size: 0.45359237, one: "pound", many: "pounds", names: "lb|lbs|pound|pounds", mate: "kg" }
+    Unit { kind: WEIGHT, size: 6.35029318, one: "stone", many: "stone", names: "st|stone|stones", mate: "kg" }
+    Unit { kind: WEIGHT, size: 0.0002, one: "carat", many: "carats", names: "ct|carat|carats", mate: "g" }
+    Unit { kind: WEIGHT, size: 0.0116638038, one: "tola", many: "tolas", names: "tola|tolas", mate: "g" }
+
+    Unit { kind: HEAT, size: 1.0, one: "degree Celsius", many: "degrees Celsius", names: "c|celsius|centigrade|celcius|degrees c|degree c|degrees celsius|degree celsius|deg c", mate: "f" }
+    Unit { kind: HEAT, size: 0.5555555555555556, shift: -17.77777777777778, one: "degree Fahrenheit", many: "degrees Fahrenheit", names: "f|fahrenheit|farenheit|degrees f|degree f|degrees fahrenheit|degree fahrenheit|deg f", mate: "c" }
+    Unit { kind: HEAT, size: 1.0, shift: -273.15, one: "kelvin", many: "kelvins", names: "k|kelvin|kelvins", mate: "c" }
+
+    Unit { kind: VOLUME, size: 0.001, one: "milliliter", many: "milliliters", names: "ml|milliliter|milliliters|millilitre|millilitres|cc|cm3|cm^3|cm³", mate: "fl oz" }
+    Unit { kind: VOLUME, size: 0.01, one: "centiliter", many: "centiliters", names: "cl|centiliter|centiliters|centilitre|centilitres" }
+    Unit { kind: VOLUME, size: 1.0, one: "liter", many: "liters", names: "l|ltr|ltrs|liter|liters|litre|litres", mate: "gal" }
+    Unit { kind: VOLUME, size: 1000.0, one: "cubic meter", many: "cubic meters", names: "m3|m^3|m³|cubic meter|cubic meters|cubic metre|cubic metres", mate: "l" }
+    Unit { kind: VOLUME, size: 28.316846592, one: "cubic foot", many: "cubic feet", names: "ft3|ft^3|ft³|cubic foot|cubic feet|cu ft", mate: "l" }
+    Unit { kind: VOLUME, size: 0.00492892159375, one: "teaspoon", many: "teaspoons", names: "tsp|tsps|teaspoon|teaspoons", mate: "ml" }
+    Unit { kind: VOLUME, size: 0.01478676478125, one: "tablespoon", many: "tablespoons", names: "tbsp|tbsps|tablespoon|tablespoons", mate: "ml" }
+    Unit { kind: VOLUME, size: 0.0295735295625, one: "US fluid ounce", many: "US fluid ounces", names: "fl oz|floz|fluid ounce|fluid ounces|oz|ounce|ounces", mate: "ml" }
+    Unit { kind: VOLUME, size: 0.2365882365, one: "US cup", many: "US cups", names: "cup|cups", mate: "ml" }
+    Unit { kind: VOLUME, size: 0.473176473, one: "US pint", many: "US pints", names: "pt|pint|pints", mate: "ml" }
+    Unit { kind: VOLUME, size: 0.946352946, one: "US quart", many: "US quarts", names: "qt|quart|quarts", mate: "l" }
+    Unit { kind: VOLUME, size: 3.785411784, one: "US gallon", many: "US gallons", names: "gal|gallon|gallons|us gallon|us gallons", mate: "l" }
+    Unit { kind: VOLUME, size: 4.54609, one: "imperial gallon", many: "imperial gallons", names: "imperial gallon|imperial gallons|uk gallon|uk gallons", mate: "l" }
+    Unit { kind: VOLUME, size: 158.987294928, one: "barrel of oil", many: "barrels of oil", names: "bbl|barrel|barrels", mate: "l" }
+
+    Unit { kind: AREA, size: 0.000001, one: "square millimeter", many: "square millimeters", names: "mm2|mm^2|mm²|sq mm|square millimeter|square millimeters|square millimetre|square millimetres" }
+    Unit { kind: AREA, size: 0.0001, one: "square centimeter", many: "square centimeters", names: "cm2|cm^2|cm²|sq cm|square centimeter|square centimeters|square centimetre|square centimetres", mate: "sq in" }
+    Unit { kind: AREA, size: 1.0, one: "square meter", many: "square meters", names: "m2|m^2|m²|sqm|sq m|sq meter|sq meters|sq metre|sq metres|square meter|square meters|square metre|square metres", mate: "sq ft" }
+    Unit { kind: AREA, size: 1000000.0, one: "square kilometer", many: "square kilometers", names: "km2|km^2|km²|sq km|square kilometer|square kilometers|square kilometre|square kilometres", mate: "sq mi" }
+    Unit { kind: AREA, size: 10000.0, one: "hectare", many: "hectares", names: "ha|hectare|hectares", mate: "acre" }
+    Unit { kind: AREA, size: 0.00064516, one: "square inch", many: "square inches", names: "in2|in^2|in²|sq in|sq inch|sq inches|square inch|square inches", mate: "sq cm" }
+    Unit { kind: AREA, size: 0.09290304, one: "square foot", many: "square feet", names: "ft2|ft^2|ft²|sqft|sq ft|sq foot|sq feet|sq. ft|square foot|square feet", mate: "sq m" }
+    Unit { kind: AREA, size: 0.83612736, one: "square yard", many: "square yards", names: "yd2|yd^2|yd²|sq yd|sq yard|sq yards|square yard|square yards|gaj", mate: "sq m" }
+    Unit { kind: AREA, size: 4046.8564224, one: "acre", many: "acres", names: "acre|acres", mate: "ha" }
+    Unit { kind: AREA, size: 2589988.110336, one: "square mile", many: "square miles", names: "mi2|mi^2|mi²|sq mi|sq mile|sq miles|square mile|square miles", mate: "sq km" }
+
+    Unit { kind: SPEED, size: 1.0, one: "meter per second", many: "meters per second", names: "m/s|mps|meter per second|meters per second|metres per second|metre per second", mate: "km/h" }
+    Unit { kind: SPEED, size: 0.2777777777777778, one: "km/h", many: "km/h", names: "km/h|kmh|kmph|kph|km/hr|kilometers per hour|kilometres per hour|kilometer per hour|km per hour", mate: "mph" }
+    Unit { kind: SPEED, size: 0.44704, one: "mph", many: "mph", names: "mph|mi/h|miles per hour|mile per hour", mate: "km/h" }
+    Unit { kind: SPEED, size: 0.5144444444444445, one: "knot", many: "knots", names: "kn|kt|kts|knot|knots", mate: "km/h" }
+    Unit { kind: SPEED, size: 0.3048, one: "foot per second", many: "feet per second", names: "ft/s|fps|feet per second|foot per second" }
+
+    Unit { kind: TIME, size: 0.000000001, one: "nanosecond", many: "nanoseconds", names: "ns|nanosecond|nanoseconds" }
+    Unit { kind: TIME, size: 0.000001, one: "microsecond", many: "microseconds", names: "us|µs|μs|microsecond|microseconds" }
+    Unit { kind: TIME, size: 0.001, one: "millisecond", many: "milliseconds", names: "ms|millisecond|milliseconds" }
+    Unit { kind: TIME, size: 1.0, one: "second", many: "seconds", names: "s|sec|secs|second|seconds" }
+    Unit { kind: TIME, size: 60.0, one: "minute", many: "minutes", names: "min|mins|minute|minutes" }
+    Unit { kind: TIME, size: 3600.0, one: "hour", many: "hours", names: "h|hr|hrs|hour|hours" }
+    Unit { kind: TIME, size: 86400.0, one: "day", many: "days", names: "d|day|days" }
+    Unit { kind: TIME, size: 604800.0, one: "week", many: "weeks", names: "wk|wks|week|weeks" }
+    Unit { kind: TIME, size: 2629746.0, one: "month", many: "months", names: "month|months" }
+    Unit { kind: TIME, size: 31556952.0, one: "year", many: "years", names: "yr|yrs|year|years" }
+
+    Unit { kind: DATA, size: 0.125, one: "bit", many: "bits", names: "bit|bits" }
+    Unit { kind: DATA, size: 1.0, one: "byte", many: "bytes", names: "b|byte|bytes" }
+    Unit { kind: DATA, size: 1000.0, one: "KB", many: "KB", names: "kb|kilobyte|kilobytes" }
+    Unit { kind: DATA, size: 1000000.0, one: "MB", many: "MB", names: "mb|megabyte|megabytes" }
+    Unit { kind: DATA, size: 1000000000.0, one: "GB", many: "GB", names: "gb|gigabyte|gigabytes" }
+    Unit { kind: DATA, size: 1000000000000.0, one: "TB", many: "TB", names: "tb|terabyte|terabytes" }
+    Unit { kind: DATA, size: 1000000000000000.0, one: "PB", many: "PB", names: "pb|petabyte|petabytes" }
+    Unit { kind: DATA, size: 1024.0, one: "KiB", many: "KiB", names: "kib|kibibyte|kibibytes" }
+    Unit { kind: DATA, size: 1048576.0, one: "MiB", many: "MiB", names: "mib|mebibyte|mebibytes" }
+    Unit { kind: DATA, size: 1073741824.0, one: "GiB", many: "GiB", names: "gib|gibibyte|gibibytes" }
+    Unit { kind: DATA, size: 1099511627776.0, one: "TiB", many: "TiB", names: "tib|tebibyte|tebibytes" }
+    Unit { kind: DATA, size: 125000.0, one: "megabit", many: "megabits", names: "mbit|mbits|megabit|megabits" }
+    Unit { kind: DATA, size: 125000000.0, one: "gigabit", many: "gigabits", names: "gbit|gbits|gigabit|gigabits" }
+
+    Unit { kind: DATA_RATE, size: 1000.0, one: "Kbps", many: "Kbps", names: "kbps|kbit/s|kb/s" }
+    Unit { kind: DATA_RATE, size: 1000000.0, one: "Mbps", many: "Mbps", names: "mbps|mbit/s|megabits per second" }
+    Unit { kind: DATA_RATE, size: 1000000000.0, one: "Gbps", many: "Gbps", names: "gbps|gbit/s|gigabits per second" }
+    Unit { kind: DATA_RATE, size: 8000000.0, one: "MB/s", many: "MB/s", names: "mb/s|megabytes per second" }
+    Unit { kind: DATA_RATE, size: 8000000000.0, one: "GB/s", many: "GB/s", names: "gb/s|gigabytes per second" }
+
+    Unit { kind: ENERGY, size: 1.0, one: "joule", many: "joules", names: "j|joule|joules" }
+    Unit { kind: ENERGY, size: 1000.0, one: "kilojoule", many: "kilojoules", names: "kj|kilojoule|kilojoules", mate: "kcal" }
+    Unit { kind: ENERGY, size: 4.184, one: "small calorie", many: "small calories", names: "cal|small calorie|small calories" }
+    Unit { kind: ENERGY, size: 4184.0, one: "kilocalorie", many: "kilocalories", names: "kcal|kilocalorie|kilocalories|calorie|calories", mate: "kj" }
+    Unit { kind: ENERGY, size: 3600.0, one: "watt-hour", many: "watt-hours", names: "wh|watt hour|watt hours|watt-hour|watt-hours" }
+    Unit { kind: ENERGY, size: 3600000.0, one: "kilowatt-hour", many: "kilowatt-hours", names: "kwh|kilowatt hour|kilowatt hours|kilowatt-hour|kilowatt-hours" }
+    Unit { kind: ENERGY, size: 1055.05585262, one: "BTU", many: "BTU", names: "btu|btus" }
+
+    Unit { kind: POWER, size: 1.0, one: "watt", many: "watts", names: "w|watt|watts" }
+    Unit { kind: POWER, size: 1000.0, one: "kilowatt", many: "kilowatts", names: "kw|kilowatt|kilowatts", mate: "hp" }
+    Unit { kind: POWER, size: 1000000.0, one: "megawatt", many: "megawatts", names: "mw|megawatt|megawatts" }
+    Unit { kind: POWER, size: 745.6998715822702, one: "horsepower", many: "horsepower", names: "hp|horsepower|bhp", mate: "kw" }
+
+    Unit { kind: PRESSURE, size: 1.0, one: "pascal", many: "pascals", names: "pa|pascal|pascals" }
+    Unit { kind: PRESSURE, size: 100.0, one: "hectopascal", many: "hectopascals", names: "hpa|mbar|millibar|millibars|hectopascal|hectopascals" }
+    Unit { kind: PRESSURE, size: 1000.0, one: "kilopascal", many: "kilopascals", names: "kpa|kilopascal|kilopascals", mate: "psi" }
+    Unit { kind: PRESSURE, size: 1000000.0, one: "megapascal", many: "megapascals", names: "mpa|megapascal|megapascals" }
+    Unit { kind: PRESSURE, size: 100000.0, one: "bar", many: "bar", names: "bar|bars", mate: "psi" }
+    Unit { kind: PRESSURE, size: 6894.757293168361, one: "psi", many: "psi", names: "psi|pounds per square inch", mate: "bar" }
+    Unit { kind: PRESSURE, size: 101325.0, one: "atmosphere", many: "atmospheres", names: "atm|atmosphere|atmospheres", mate: "bar" }
+    Unit { kind: PRESSURE, size: 133.322387415, one: "mmHg", many: "mmHg", names: "mmhg|torr" }
+
+    Unit { kind: ANGLE, size: 1.0, one: "degree", many: "degrees", names: "deg|degs|degree|degrees|°" }
+    Unit { kind: ANGLE, size: 57.29577951308232, one: "radian", many: "radians", names: "rad|rads|radian|radians" }
+    Unit { kind: ANGLE, size: 360.0, one: "turn", many: "turns", names: "turn|turns|revolution|revolutions" }
+    Unit { kind: ANGLE, size: 0.016666666666666666, one: "arcminute", many: "arcminutes", names: "arcmin|arcminute|arcminutes" }
+    Unit { kind: ANGLE, size: 0.0002777777777777778, one: "arcsecond", many: "arcseconds", names: "arcsec|arcsecond|arcseconds" }
+
+    Unit { kind: FUEL, size: 1.0, one: "km per liter", many: "km per liter", names: "kmpl|km/l|kpl|kilometers per liter|kilometres per litre", mate: "mpg" }
+    Unit { kind: FUEL, size: 0.425143707430272, one: "US mpg", many: "US mpg", names: "mpg|miles per gallon", mate: "kmpl" }
+    Unit { kind: FUEL, size: 0.3540061899346471, one: "UK mpg", many: "UK mpg", names: "uk mpg|imperial mpg", mate: "kmpl" }
+]
+
+/// Whether `word` is one of the `names`, which have `|` between them.
+pub fn is_named(names: str, word: [u8]) -> bool {
+    if word.len() == 0 { return false }
+    let n = names.len()
+    let from: u64 = 0
+    while from < n {
+        let to = from
+        while to < n && names.byte(to) != '|' { to += 1 }
+        if to - from == word.len() {
+            let same = true
+            for i in 0..word.len() {
+                if names.byte(from + i) != word[i] {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+        from = to + 1
+    }
+    false
+}
+
+/// Whether one of the `names` goes on from `word`.
+pub fn starts_name(names: str, word: [u8]) -> bool {
+    let n = names.len()
+    let from: u64 = 0
+    while from + word.len() <= n {
+        let same = true
+        for i in 0..word.len() {
+            if names.byte(from + i) != word[i] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+        while from < n && names.byte(from) != '|' { from += 1 }
+        from += 1
+    }
+    false
+}
+
+/// The unit with a name.
+pub fn unit_named(word: [u8]) -> Option<u64> {
+    for i in 0..UNITS.len() { if is_named(UNITS[i].names, word) { return .Some(i) } }
+    .None
+}

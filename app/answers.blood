@@ -1,0 +1,195 @@
+/// What quick search needs from Windows and the web for its answers: exchange rates, the time in other
+/// places, what this PC is set to, and the few things it can do to the PC itself.
+namespace app
+
+/// `winhttp.dll`. Any thread may call it.
+@target(os: "windows")
+pub shareable extern service Net {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn patience(h: u64, find: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn connect(h: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(h: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, types: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn send(h: u64, headers: u64, headers_len: u32, data: u64, data_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(h: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn number(h: u64, what: u32, name: u64, mut out: u32, mut len: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(h: u64, @ptr mut out: [u8], n: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+// ---- exchange rates ----
+
+/// Lists of the day's rates that anyone may read: a public list with some three hundred currencies, at
+/// two addresses, and that of the European Central Bank with thirty.
+const RATE_LISTS: [(str, str); 3] = [
+    ("cdn.jsdelivr.net", "/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json")
+    ("latest.currency-api.pages.dev", "/v1/currencies/usd.min.json")
+    ("www.ecb.europa.eu", "/stats/eurofxref/eurofxref-daily.xml")
+]
+/// Rates change once a day.
+pub const RATES_LAST: u64 = 12 * 3600 * 10_000_000
+
+/// Fetches a page over HTTPS. Only the address is sent, and never anything that was typed.
+priv fn fetch(host: str, path: str) -> Option<Vec<u8>> needs { Net } {
+    // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    let session = Net.open(winapi.wide("Mozilla/5.0"), 4, 0, 0, 0)
+    if session == 0 { return .None }
+    defer { let _ = Net.close(session) }
+    let _ = Net.patience(session, 4000, 4000, 4000, 6000)
+    let line = Net.connect(session, winapi.wide(host), 443, 0)
+    if line == 0 { return .None }
+    defer { let _ = Net.close(line) }
+    // WINHTTP_FLAG_SECURE
+    let ask = Net.request(line, winapi.wide("GET"), winapi.wide(path), 0, 0, 0, 0x80_0000)
+    if ask == 0 { return .None }
+    defer { let _ = Net.close(ask) }
+    if Net.send(ask, 0, 0, 0, 0, 0, 0) == 0 || Net.receive(ask, 0) == 0 { return .None }
+    let status: u32 = 0
+    let len: u32 = 4
+    // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
+    if Net.number(ask, 0x2000_0013, 0, mut status, mut len, 0) == 0 || status != 200 { return .None }
+    let out: Vec<u8> = []
+    let block: Vec<u8> = Vec.filled(16384, 0)
+    loop {
+        let got: u32 = 0
+        if Net.read(ask, mut block, 16384, mut got) == 0 { return .None }
+        if got == 0 { return .Some(move out) }
+        out.append_copy(block[0..got.to_u64()].to_vec())
+        // None of the lists is a tenth of this.
+        if out.len() > 1_000_000 { return .None }
+    }
+}
+
+/// Gets the rates: the ones in the file at `path`, and new ones when those are old. The file has when
+/// it was fetched in its first line and then the list as it came.
+pub fn get_rates(desk: Desk, news: std.sync.Channel<News>, path: str) needs { Net, Sys, winapi.Kernel } {
+    let now: u64 = 0
+    winapi.Kernel.file_time_now(mut now)
+    let have = false
+    if (try winapi.read_file(path, 1_000_000)).ok() is .Some(data) {
+        let end: u64 = 0
+        let at: u64 = 0
+        while end < data.len() && end < 20 && data[end] >= '0' && data[end] <= '9' {
+            at = at * 10 + (data[end] - '0').to_u64()
+            end += 1
+        }
+        if end < data.len() && data[end] == '\n' {
+            if model.read_rates(data[end + 1..data.len()]) is .Some(r) {
+                have = true
+                tell(desk, news, .Rates { rates: r.clone(), at })
+                if at <= now && now - at < RATES_LAST { return }
+            }
+        }
+    }
+    for (host, page) in RATE_LISTS {
+        let .Some(data) = fetch(host, page) else { continue }
+        let .Some(r) = model.read_rates(data) else { continue }
+        tell(desk, news, .Rates { rates: r.clone(), at: now })
+        let file = std.bytes.of_str("$now\n")
+        file.append_copy(data)
+        keep_file(path, file)
+        return
+    }
+    if !have { tell(desk, news, .NoRates) }
+}
+
+// ---- the clock and the settings ----
+
+/// What answers depend on besides the question. `home` is the code of the money used here.
+pub struct Habits { home: Vec<u8> = [], day_first: bool = true, half_days: bool = true }
+
+/// A setting of the user's region, such as the order of dates.
+priv fn region_text(what: u32) -> str needs { Sys } {
+    let out: Vec<u16> = Vec.filled(80, 0)
+    if Sys.region_text(0, what, mut out, 80) == 0 { "" } else { winapi.narrow(out) }
+}
+
+pub fn read_habits() -> Habits needs { Sys } {
+    // LOCALE_SINTLSYMBOL, LOCALE_SSHORTDATE, LOCALE_ITIME
+    let home = std.bytes.of_str(region_text(0x15))
+    home.truncate(3)
+    // PCs are often left at "United States" elsewhere, but their clocks are right.
+    if home.len() != 3 || home.view_of() == b"USD" {
+        let zone: Vec<u16> = Vec.filled(128, 0)
+        let len: u32 = 256
+        // HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ
+        let _ = Sys.registry_text(0xFFFF_FFFF_8000_0002, winapi.wide(r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation"), winapi.wide("TimeZoneKeyName"), 2, 0, mut zone, mut len)
+        home = std.bytes.of_str(model.money_of_zone(winapi.narrow(zone)) ?? "USD")
+    }
+    let order = std.bytes.of_str(region_text(0x1F))
+    Habits { home, day_first: order.len() > 0 && order[0] == 'd', half_days: region_text(0x23) != "1" }
+}
+
+priv fn utc_now() -> SystemTime needs { Sys } {
+    let t = FileTime { low: 0, high: 0 }
+    let utc = SystemTime {}
+    Sys.time_now(mut t)
+    let _ = Sys.to_system_time(t, mut utc)
+    utc
+}
+
+priv fn minutes_of(t: SystemTime) -> i64 { model.day_number(t.year.to_i64(), t.month.to_i64(), t.day.to_i64()) * 1440 + t.hour.to_i64() * 60 + t.minute.to_i64() }
+
+/// The day and time here.
+pub fn now_here(h: Habits) -> model.Now needs { Sys } {
+    let utc = utc_now()
+    let local = SystemTime {}
+    if Sys.to_local_time(0, utc, mut local) == 0 { local = utc }
+    model.Now { day: minutes_of(local) / 1440, minute: minutes_of(local) % 1440, offset: minutes_of(local) - minutes_of(utc), day_first: h.day_first, half_days: h.half_days }
+}
+
+/// How many minutes a time zone of Windows is ahead of UTC now.
+pub fn offset_of(zone: str) -> Option<i64> needs { Sys } {
+    let rules: Vec<u16> = Vec.filled(22, 0)
+    let len: u32 = 44
+    // HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY
+    if Sys.registry_text(0xFFFF_FFFF_8000_0002, winapi.wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\$zone"), winapi.wide("TZI"), 8, 0, mut rules, mut len) != 0 || len != 44 { return .None }
+    // Bias, StandardBias, DaylightBias, StandardDate and DaylightDate, to be put in the order of a
+    // TIME_ZONE_INFORMATION, which has names in between.
+    let info: Vec<u16> = Vec.filled(86, 0)
+    for (from, to, n) in [(0u64, 0u64, 2u64), (6u64, 34u64, 8u64), (2u64, 42u64, 2u64), (14u64, 76u64, 8u64), (4u64, 84u64, 2u64)] { for i in 0..n { info[to + i] = rules[from + i] } }
+    let at = pin(info)
+    defer { unpin(at) }
+    let utc = utc_now()
+    let there = SystemTime {}
+    if at == 0 || Sys.to_local_time(at, utc, mut there) == 0 { return .None }
+    .Some(minutes_of(there) - minutes_of(utc))
+}
+
+/// The answer to a question about the time.
+pub fn time_answer(text: str, now: model.Now) -> Option<model.Answer> needs { Sys } {
+    let ask = model.ask_time(text)?
+    let from = if ask.from == 0 { now.offset } else { offset_of(model.zone_of(ask.from))? }
+    let to = if ask.to == 0 { now.offset } else { offset_of(model.zone_of(ask.to))? }
+    .Some(model.answer_time(ask, now, from, to))
+}
+
+// ---- doing things to the PC ----
+
+/// Does one of the commands. The ones that close or delete something have been agreed to.
+pub fn do_deed(desk: Desk, news: std.sync.Channel<News>, deed: model.Deed) needs { Sys, winapi.Kernel } {
+    match deed {
+        .Lock => { let _ = Sys.lock() }
+        .Sleep => { let _ = Sys.suspend(0, 0, 0) }
+        .SignOut => shut_down(desk, news, "/l")
+        .Restart => shut_down(desk, news, "/r /t 0")
+        .ShutDown => shut_down(desk, news, "/s /t 0")
+        .EmptyBin => {
+            // SHERB_NOCONFIRMATION, as the question has been answered. It says "unexpected" when there
+            // is nothing in it.
+            if Sys.empty_bin(0, 0, 1).to_u32() == 0x8000_FFFF { tell(desk, news, .Failed("The Recycle Bin is already empty.")) }
+        }
+    }
+}
+
+priv fn shut_down(desk: Desk, news: std.sync.Channel<News>, how: str) needs { Sys, winapi.Kernel } {
+    let room: Vec<u16> = Vec.filled(300, 0)
+    let _ = Sys.expand(winapi.wide(r"%SystemRoot%\System32\shutdown.exe"), mut room, 300)
+    let file = pin(room)
+    let words = pin(winapi.wide(how))
+    defer {
+        unpin(file)
+        unpin(words)
+    }
+    // SEE_MASK_NOASYNC, SW_HIDE
+    if Sys.run(mut ShellRun { mask: 0x100, hwnd: desk.hwnd, file, parameters: words, show: 0 }) == 0 { tell(desk, news, .Failed("Windows didn't accept that.\n\n${error_text(winapi.Kernel.last_error())}")) }
+}

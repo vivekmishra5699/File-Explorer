@@ -14,7 +14,7 @@ function Remove-Own {
     if (Get-ItemProperty $run -Name 'Fast Explorer' -ErrorAction SilentlyContinue) { Remove-ItemProperty $run -Name 'Fast Explorer' }
     if (Test-Path 'HKCU:\Software\Fast Explorer') { Remove-Item 'HKCU:\Software\Fast Explorer' -Recurse }
     $own = Join-Path $env:LOCALAPPDATA 'Fast Explorer'
-    foreach ($name in 'recent.txt', 'recent.txt.new') { if (Test-Path (Join-Path $own $name)) { Remove-Item (Join-Path $own $name) } }
+    foreach ($name in 'recent.txt', 'recent.txt.new', 'rates.txt', 'rates.txt.new') { if (Test-Path (Join-Path $own $name)) { Remove-Item (Join-Path $own $name) } }
     if ((Test-Path $own) -and -not (Get-ChildItem $own -Force)) { Remove-Item $own }
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent()

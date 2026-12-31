@@ -1,58 +1,144 @@
-/// Works out sums typed into quick search, such as `12*(3+4)` or `18% of 2,500`.
+/// Works out sums typed into quick search, such as `12*(3+4)`, `500 + 10%` or `sqrt 2`.
 namespace model
 
-priv struct Reader { text: Vec<u8>, at: u64 = 0, bad: bool = false, signs: u64 = 0, depth: u64 = 0 }
+/// What quick search shows for a question, and what it puts on the clipboard.
+///
+/// `late` answers go below the files, as the text may just as well be the name of one.
+pub struct Answer { text: str, copy: str, detail: str, kind: str, late: bool = false }
 
-priv fn Reader.peek(mut r: Reader) -> u8 {
+/// Reads numbers and sums from the start of a text, which has to be in lower case.
+struct Reader {
+    text: Vec<u8>
+    at: u64 = 0
+    /// It isn't a sum.
+    bad: bool = false
+    /// How many things there were to work out.
+    signs: u64 = 0
+    depth: u64 = 0
+    /// What was read last is a percentage and nothing else.
+    share: bool = false
+    /// Inside `sin` and the like, where a number may be in degrees.
+    turning: u64 = 0
+    degrees: bool = false
+    radians: bool = false
+    /// A `k` right after a number isn't a thousand.
+    plain: bool = false
+}
+
+const PI: f64 = 3.141592653589793
+
+/// A question as it is compared: in lower case, with single spaces, and without the words people put
+/// around it.
+pub fn plain_question(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in index.fold_ascii(std.bytes.of_str(text.trim())) {
+        let c = if b == '\t' { 32 } else { b }
+        if c == ' ' && (out.len() == 0 || out[out.len() - 1] == ' ') { continue }
+        out.push(c)
+    }
+    while out.len() > 0 && (out[out.len() - 1] == ' ' || out[out.len() - 1] == '?' || out[out.len() - 1] == '=') { out.truncate(out.len() - 1) }
+    for say in ["= ", "=", "what is ", "what's ", "whats ", "calculate ", "compute ", "convert ", "how much is ", "how much are "] {
+        let words = std.bytes.of_str(say)
+        if begins(out, words) { out = out[words.len()..out.len()].to_vec() }
+    }
+    out
+}
+
+fn begins(text: [u8], words: [u8]) -> bool { text.len() >= words.len() && text[0..words.len()] == words }
+
+fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn Reader.peek(mut r: Reader) -> u8 {
     while r.at < r.text.len() && r.text[r.at] == ' ' { r.at += 1 }
     if r.at < r.text.len() { r.text[r.at] } else { 0 }
 }
 
 /// Moves past `word` when it comes next.
-priv fn Reader.takes(mut r: Reader, word: [u8]) -> bool {
+fn Reader.takes(mut r: Reader, word: [u8]) -> bool {
     let _ = r.peek()
     if r.at + word.len() > r.text.len() || r.text[r.at..r.at + word.len()] != word { return false }
     r.at += word.len()
     true
 }
 
-/// `a + b - c`
-priv fn Reader.sum(mut r: Reader) -> f64 {
+/// The same, for a word that has to end there.
+fn Reader.takes_word(mut r: Reader, word: [u8]) -> bool {
+    let from = r.at
+    if !r.takes(word) { return false }
+    if r.at < r.text.len() && is_letter(r.text[r.at]) {
+        r.at = from
+        return false
+    }
+    true
+}
+
+/// `a + b - c`. A percentage is one of what it is added to: `500 + 10%` is 550.
+fn Reader.sum(mut r: Reader) -> f64 {
     let v = r.product()
+    let share = r.share
     loop {
-        if r.takes(b"+") {
-            r.signs += 1
-            v = v + r.product()
-        } else if r.takes(b"-") {
-            r.signs += 1
-            v = v - r.product()
-        } else { return v }
+        let less = false
+        if r.takes(b"-") || r.takes(b"\xE2\x88\x92") || r.takes_word(b"minus") { less = true } else if !r.takes(b"+") && !r.takes_word(b"plus") {
+            r.share = share
+            return v
+        }
+        r.signs += 1
+        let x = r.product()
+        if r.share && !share { x = v * x }
+        let sum = if less { v - x } else { v + x }
+        // What is left of 0.3 - 0.1 - 0.2 is nothing.
+        let size = std.f64.abs(v) + std.f64.abs(x)
+        v = if std.f64.abs(sum) < size * 1.0e-15 { 0.0 } else { sum }
     }
 }
 
-/// `a * b / c`
+/// `a * b / c`, `18% of 2500`, `20% off 500`, `17 mod 5`
 priv fn Reader.product(mut r: Reader) -> f64 {
     let v = r.power()
     loop {
-        if r.takes(b"*") || r.takes(b"x") || r.takes(b"of") || r.takes(b"\xC3\x97") {
-            r.signs += 1
+        let share = r.share
+        if r.takes(b"*") || r.takes_cross() || r.takes(b"\xC3\x97") || r.takes_word(b"times") || r.takes_word(b"multiplied by") || r.takes_word(b"of") {
             v = v * r.power()
-        } else if r.takes(b"/") || r.takes(b"\xC3\xB7") {
-            r.signs += 1
+        } else if r.takes(b"/") || r.takes(b"\xC3\xB7") || r.takes_word(b"divided by") {
             v = v / r.power()
+        } else if share && r.takes_word(b"off") {
+            v = (1.0 - v) * r.power()
+        } else if r.takes_word(b"mod") {
+            let by = r.power()
+            v = v - by * std.f64.floor(v / by)
         } else { return v }
+        r.signs += 1
+        r.share = false
     }
 }
 
-/// `a ^ b`, with whole numbers up to 1000 for `b`.
+/// An `x` between two numbers.
+priv fn Reader.takes_cross(mut r: Reader) -> bool {
+    if r.peek() != 'x' { return false }
+    let from = r.at
+    r.at += 1
+    let next = r.peek()
+    if is_digit(next) || next == '(' || next == '.' || next == '-' { return true }
+    r.at = from
+    false
+}
+
+/// `a ^ b`
 priv fn Reader.power(mut r: Reader) -> f64 {
     let v = r.value()
-    if !r.takes(b"^") { return v }
+    if !r.takes(b"^") && !r.takes(b"**") { return v }
     r.signs += 1
     let n = r.power()
-    if n != n || n > 1000.0 || n < -1000.0 || n.to_i64().to_f64() != n {
+    r.share = false
+    if n != n || n > 1000.0 || n < -1000.0 {
         r.bad = true
         return 0.0
+    }
+    if std.f64.floor(n) != n {
+        if v < 0.0 { r.bad = true }
+        return std.f64.pow(v, n)
     }
     let times = n.to_i64()
     let out: f64 = 1.0
@@ -60,97 +146,297 @@ priv fn Reader.power(mut r: Reader) -> f64 {
     if times < 0 { 1.0 / out } else { out }
 }
 
-/// A number, something in brackets, or either with a sign, `sqrt` or `%`.
+/// A number, something in brackets, or either with a sign, a function in front or a mark after it.
 priv fn Reader.value(mut r: Reader) -> f64 {
     r.depth += 1
     if r.depth > 200 { r.bad = true }
     if r.bad { return 0.0 }
-    let v: f64 = 0.0
     if r.takes(b"-") { return -r.value() }
     if r.takes(b"+") { return r.value() }
-    if r.takes(b"sqrt") {
-        r.signs += 1
-        v = std.f64.sqrt(r.value())
-    } else if r.takes(b"(") {
-        v = r.sum()
+    let v = r.function() ?? if r.takes(b"(") {
+        let inner = r.sum()
         if !r.takes(b")") && r.peek() != 0 { r.bad = true }
-    } else {
-        v = r.number()
-    }
-    while r.takes(b"%") {
+        inner
+    } else { r.number() }
+    r.share = false
+    loop {
+        if r.takes(b"%") || r.takes_word(b"percent") {
+            v = v / 100.0
+            r.share = true
+        } else if r.takes(b"!") {
+            if v < 0.0 || v > 170.0 || std.f64.floor(v) != v {
+                r.bad = true
+                return 0.0
+            }
+            let out: f64 = 1.0
+            for i in 0..v.to_u64() { out = out * (i + 1).to_f64() }
+            v = out
+        } else if r.takes(b"\xC2\xB2") || r.takes_word(b"squared") { v = v * v } else if r.takes(b"\xC2\xB3") || r.takes_word(b"cubed") { v = v * v * v } else if r.turning > 0 && (r.takes(b"\xC2\xB0") || r.takes_word(b"degrees") || r.takes_word(b"degree") || r.takes_word(b"deg")) {
+            v = v * PI / 180.0
+            r.degrees = true
+        } else { return v }
         r.signs += 1
-        v = v / 100.0
     }
-    v
 }
 
+priv const NAMES: [str; 18] = ["square root of", "sqrt", "cube root of", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "log", "ln", "exp", "abs", "round", "floor", "ceil", "log2"]
+
+/// `sqrt 16`, `log(100)`, `pi`
+priv fn Reader.function(mut r: Reader) -> Option<f64> {
+    let next = r.peek()
+    if !is_letter(next) && next != 0xCF && next != 0xE2 { return .None }
+    if r.takes_word(b"pi") || r.takes(b"\xCF\x80") {
+        r.signs += 1
+        return .Some(PI)
+    }
+    // On its own it is the start of a name.
+    if r.takes_word(b"e") { return .Some(2.718281828459045) }
+    let which: u64 = NAMES.len()
+    if r.takes(b"\xE2\x88\x9A") { which = 1 } else if r.takes(b"log2") { which = 17 } else {
+        for i in 0..NAMES.len() {
+            if r.takes_word(std.bytes.of_str(NAMES[i])) {
+                which = i
+                break
+            }
+        }
+    }
+    if which == NAMES.len() { return .None }
+    r.signs += 1
+    let turns = which >= 4 && which <= 6
+    if turns { r.turning += 1 }
+    let x = r.value()
+    if turns { r.turning -= 1 }
+    if which >= 4 && which <= 9 { r.radians = true }
+    let v = match which {
+        0 | 1 => std.f64.sqrt(x), 2 | 3 => std.f64.cbrt(x), 4 => std.f64.sin(x), 5 => std.f64.cos(x), 6 => std.f64.tan(x)
+        7 => std.f64.asin(x), 8 => std.f64.acos(x), 9 => std.f64.atan(x), 10 => std.f64.log10(x), 11 => std.f64.ln(x), 12 => std.f64.exp(x)
+        13 => std.f64.abs(x), 14 => std.f64.round(x), 15 => std.f64.floor(x), 16 => std.f64.ceil(x), _ => std.f64.log2(x)
+    }
+    // The sine of 180° is nothing.
+    if turns && std.f64.abs(v) < 1.0e-15 { v = 0.0 }
+    .Some(v)
+}
+
+priv const SMALL: [str; 28] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"
+]
+
+/// A number in digits or words, with what comes after it, as in `1.5 million` or `2 lakh 50 thousand`.
 priv fn Reader.number(mut r: Reader) -> f64 {
+    let v = r.digits() ?? r.small_word() ?? if r.at < r.text.len() && r.scale(true) > 0.0 { 1.0 } else {
+        r.bad = true
+        return 0.0
+    }
+    let scale = r.scale(false)
+    if scale == 0.0 { return v }
+    let total = v * scale
+    // Smaller parts that follow.
+    loop {
+        let from = r.at
+        let _ = r.peek()
+        let more = r.digits() ?? r.small_word() ?? 0.0
+        let smaller = if more > 0.0 { r.scale(false) } else { 0.0 }
+        if smaller == 0.0 || smaller >= scale {
+            r.at = from
+            return total
+        }
+        total += more * smaller
+        scale = smaller
+    }
+}
+
+priv fn Reader.digits(mut r: Reader) -> Option<f64> {
     let _ = r.peek()
+    let from = r.at
     let v: f64 = 0.0
     let digits: u64 = 0
-    let part: f64 = 0.0
+    let below: f64 = 0.0
     while r.at < r.text.len() {
         let b = r.text[r.at]
-        if b >= '0' && b <= '9' {
-            let d = (b - '0').to_f64()
+        if is_digit(b) {
             digits += 1
-            if part == 0.0 { v = v * 10.0 + d } else {
-                v = v + d * part
-                part = part / 10.0
-            }
-        } else if b == '.' && part == 0.0 {
-            part = 0.1
-        } else if !(b == ',' && digits > 0 && part == 0.0) { break }
+            v = v * 10.0 + (b - '0').to_f64()
+            below = below * 10.0
+        } else if b == '.' && below == 0.0 {
+            below = 1.0
+        } else if !(b == ',' && digits > 0 && below == 0.0 && r.at + 1 < r.text.len() && is_digit(r.text[r.at + 1])) { break }
         r.at += 1
     }
-    if digits == 0 { r.bad = true }
+    if digits == 0 {
+        r.at = from
+        return .None
+    }
+    if below > 1.0 { v = v / below }
+    // 1e6
+    if r.at + 1 < r.text.len() && r.text[r.at] == 'e' {
+        let at = r.at + 1
+        let less = r.text[at] == '-'
+        if (less || r.text[at] == '+') && at + 1 < r.text.len() { at += 1 }
+        let n: u64 = 0
+        let begun = at
+        while at < r.text.len() && is_digit(r.text[at]) && n < 1000 {
+            n = n * 10 + (r.text[at] - '0').to_u64()
+            at += 1
+        }
+        if at > begun {
+            r.at = at
+            let times: f64 = 1.0
+            for _ in 0..n { times = times * 10.0 }
+            v = if less { v / times } else { v * times }
+        }
+    }
+    .Some(v)
+}
+
+priv fn Reader.small_word(mut r: Reader) -> Option<f64> {
+    if !is_letter(r.peek()) { return .None }
+    for i in 0..SMALL.len() { if r.takes_word(std.bytes.of_str(SMALL[i])) { return .Some(if i < 20 { i.to_f64() } else { ((i - 18) * 10).to_f64() }) } }
+    if r.takes_word(b"half a") || r.takes_word(b"half an") || r.takes_word(b"half") { return .Some(0.5) }
+    let from = r.at
+    if (r.takes_word(b"an") || r.takes_word(b"a")) && r.at < r.text.len() && r.text[r.at] == ' ' { return .Some(1.0) }
+    r.at = from
+    .None
+}
+
+priv const SCALES: [(str, f64); 17] = [
+    ("hundred", 100.0), ("thousand", 1000.0), ("lakh", 100000.0), ("lakhs", 100000.0), ("lac", 100000.0), ("lacs", 100000.0)
+    ("million", 1000000.0), ("millions", 1000000.0), ("mn", 1000000.0), ("crore", 10000000.0), ("crores", 10000000.0), ("cr", 10000000.0)
+    ("billion", 1000000000.0), ("billions", 1000000000.0), ("bn", 1000000000.0), ("trillion", 1000000000000.0), ("dozen", 12.0)
+]
+
+/// What a number is multiplied by for the word after it, or 0. `look` leaves the word where it is.
+priv fn Reader.scale(mut r: Reader, look: bool) -> f64 {
+    let from = r.at
+    let v: f64 = 0.0
+    // Only right after the number: "300 k" are kelvins.
+    if !look && !r.plain && r.at < r.text.len() && r.text[r.at] == 'k' && r.takes_word(b"k") { v = 1000.0 }
+    if v == 0.0 && is_letter(r.peek()) {
+        for (word, size) in SCALES {
+            if r.takes_word(std.bytes.of_str(word)) {
+                v = size
+                // "2 lakh" is a sum of its own.
+                r.signs += 1
+                break
+            }
+        }
+    }
+    if v == 0.0 || look { r.at = from }
     v
 }
 
 /// The answer to a sum, or nothing when the text isn't one.
-pub fn work_out(text: str) -> Option<str> {
-    let low = index.fold_ascii(std.bytes.of_str(text.trim()))
-    // "=" at either end is what people type out of habit.
-    let from: u64 = if low.len() > 0 && low[0] == '=' { 1 } else { 0 }
-    let to = low.len()
-    if to > from && low[to - 1] == '=' { to -= 1 }
-    let r = Reader { text: low[from..to].to_vec() }
+pub fn work_out(text: str) -> Option<Answer> {
+    let q = plain_question(text)
+    if share_of(q) is .Some(v) { return .Some(Answer { text: "${number_text(v)}%", copy: number_text(v), detail: text.trim(), kind: "Sum" }) }
+    let r = Reader { text: move q }
     let v = r.sum()
     if r.bad || r.signs == 0 || r.peek() != 0 || v != v || v > 1.0e300 || v < -1.0e300 { return .None }
-    .Some(number_text(v))
+    let detail = text.trim()
+    if r.radians && !r.degrees { detail = "$detail  ·  angles are in radians, or type sin 30° for degrees" }
+    .Some(Answer { text: number_text(v), copy: number_text(v), detail, kind: "Sum" })
+}
+
+/// `50 as a % of 200`, `50 is what percent of 200`, `what percent of 200 is 50`, in percent.
+priv fn share_of(q: [u8]) -> Option<f64> {
+    for say in [" as a % of ", " as % of ", " as a percentage of ", " as percent of ", " is what % of ", " is what percent of ", " is what percentage of "] {
+        let words = std.bytes.of_str(say)
+        if place_of(q, words, 0) is .Some(at) { return share(q[0..at], q[at + words.len()..q.len()]) }
+    }
+    for say in ["what % of ", "what percent of ", "what percentage of "] {
+        let words = std.bytes.of_str(say)
+        if begins(q, words) && place_of(q, b" is ", 0) is .Some(at) { return share(q[at + 4..q.len()], q[words.len()..at]) }
+    }
+    .None
+}
+
+priv fn share(part: [u8], whole: [u8]) -> Option<f64> {
+    let a = Reader { text: part.to_vec() }
+    let b = Reader { text: whole.to_vec() }
+    let x = a.sum()
+    let y = b.sum()
+    if a.bad || b.bad || a.peek() != 0 || b.peek() != 0 || y == 0.0 { return .None }
+    .Some(x / y * 100.0)
+}
+
+/// Where `what` is in `data`, from `at` on.
+fn place_of(data: [u8], what: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i + what.len() <= data.len() {
+        if data[i] == what[0] && data[i..i + what.len()] == what { return .Some(i) }
+        i += 1
+    }
+    .None
 }
 
 /// A number with at most ten digits after the point.
-priv fn number_text(v: f64) -> str {
-    let positive = if v < 0.0 { -v } else { v }
-    if positive >= 1.0e15 || positive > 0.0 && positive < 1.0e-6 { return "$v" }
-    let whole = positive.to_u64()
-    let rest = ((positive - whole.to_f64()) * 1.0e10 + 0.5).to_u64()
+fn number_text(v: f64) -> str {
+    let positive = std.f64.abs(v)
+    if positive >= 1.0e15 || positive > 0.0 && positive < 1.0e-6 { return short_text(v) }
     // Large numbers hold fewer digits after the point than that.
     let digits: u64 = 10
-    let size = whole
+    let size = positive.to_u64()
     while size >= 100_000 && digits > 0 {
         size /= 10
         digits -= 1
-        rest = (rest + 5) / 10
     }
+    fixed_text(v, digits, 0)
+}
+
+/// Very large and very small numbers: `1.5e21`.
+priv fn short_text(v: f64) -> str {
+    let positive = std.f64.abs(v)
+    let power: i64 = std.f64.floor(std.f64.log10(positive)).to_i64()
+    // Two steps, as ten to the power of 308 is the most there is.
+    let half = power / 2
+    let front = positive / std.f64.pow(10.0, half.to_f64()) / std.f64.pow(10.0, (power - half).to_f64())
+    let head = fixed_text(front, 9, 0)
+    if head == "10" {
+        head = "1"
+        power += 1
+    }
+    "${if v < 0.0 { "-" } else { "" }}${head}e$power"
+}
+
+/// A number with at most `digits` after the point, and none that are only zeros. `group` puts commas
+/// in: 1 as in 1,234,567 and 2 as in 12,34,567.
+fn fixed_text(v: f64, digits: u64, group: u64) -> str { trimmed(exact_text(v, digits, group)) }
+
+/// A number with that many digits after the point.
+fn exact_text(v: f64, digits: u64, group: u64) -> str {
+    let positive = std.f64.abs(v)
     let scale: u64 = 1
     for _ in 0..digits { scale *= 10 }
+    let whole = positive.to_u64()
+    let rest = ((positive - whole.to_f64()) * scale.to_f64() + 0.5).to_u64()
     if rest >= scale {
         whole += 1
         rest = 0
     }
-    let out = if v < 0.0 && (whole > 0 || rest > 0) { "-$whole" } else { "$whole" }
-    if rest == 0 { return out }
-    while rest % 10 == 0 {
-        rest /= 10
-        digits -= 1
+    let front = std.bytes.of_str("$whole")
+    let out: Vec<u8> = []
+    if v < 0.0 && (whole > 0 || rest > 0) { out.push('-') }
+    for i in 0..front.len() {
+        let left = front.len() - i
+        if i > 0 && (group == 1 && left % 3 == 0 || group == 2 && (left == 3 || left > 3 && left % 2 == 1)) { out.push(',') }
+        out.push(front[i])
     }
-    let tail = "$rest"
-    out.push(".")
-    for _ in tail.len()..digits { out.push("0") }
-    out.push(tail)
-    out
+    if digits > 0 {
+        out.push('.')
+        let tail = std.bytes.of_str("$rest")
+        for _ in tail.len()..digits { out.push('0') }
+        out.append_copy(tail)
+    }
+    text_of(out)
+}
+
+priv fn trimmed(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    if !b.contains('.') { return text.clone() }
+    let to = b.len()
+    while b[to - 1] == '0' { to -= 1 }
+    if b[to - 1] == '.' { to -= 1 }
+    text_of(b[0..to])
 }
 
 /// Whether a text looks more like a date or a number with dashes than like a sum: `2024-12-31`.

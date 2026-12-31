@@ -11,7 +11,7 @@ experimental language from Anomaly.
 - **Search by name on every key press**, on all drives or in one folder. Several words can come in
   any order, `"quoted text"` is one word, and `*` and `?` match whole names (`*.pdf`).
 - **Quick search** opens over any program with Alt+Space. It finds apps, files, folders and Windows
-  settings, and works out sums. See below.
+  settings, and answers questions such as `10 dollars in rupees`. See below.
 - **Search inside files** in the open folder. Results appear as they are found.
 - **Browse** with tabs, a folder tree, a path you can click on or type in, and sorting.
 - **Copy, cut, paste, rename, delete and undo**, with the usual Windows progress and conflict
@@ -30,8 +30,28 @@ Press **Alt+Space** and type. The best match is marked, and Enter opens it.
 - Apps come first, then files and folders you are likely to mean. Those deep inside Windows, program
   folders or caches come last.
 - `vsc` finds Visual Studio Code: the first letters of a name's words are enough for apps.
-- `18% of 2,500`, `12*(3+4)` or `sqrt(2)` shows the answer, and Enter copies it.
 - What you open often moves up, and the last things you opened are there before you type.
+
+It also answers questions while you type them. Enter copies the answer.
+
+![Quick search answering "250 dollars in rupees", "10 km to miles", "20% off 1499" and "time in tokyo"](docs/answers.png)
+
+| Ask for | For example |
+|---|---|
+| Money | `10 usd to inr`, `2 lakh rupees in dollars`, or just `10 dollars` |
+| Units | `10 km to miles`, `5 ft 6 in to cm`, `72 f in c`, `100 gaj in sq ft`, or just `10 kg` |
+| Sums | `12*(3+4)`, `500 + 10%`, `20% off 1499`, `50 is what % of 200`, `sqrt 2`, `sin 30°`, `1.5 crore / 12` |
+| Dates | `days until 25 dec`, `30 days from today`, `days between 1 jan and 15 feb`, `what day is 15 aug 2027` |
+| Time elsewhere | `time in tokyo`, `5pm est in ist` |
+
+- An amount of money without a second currency is shown in the money of your country and a few others.
+  The country comes from the region in Windows' settings, or from the time zone when the region is the
+  United States.
+- `github.com` opens the site. `define`, `weather in`, `youtube`, `wiki`, `map of` and `translate`
+  with something after them open the right page in your browser, and the last row searches the web for
+  anything else.
+- `lock`, `sleep`, `sign out`, `restart`, `shut down` and `empty recycle bin` do just that. All but the
+  first two ask first.
 
 The shortcut works while an explorer window is open. To have it all the time, turn on **… > Keep quick
 search ready in the background**. Fast Explorer then starts with Windows and stays next to the clock
@@ -107,9 +127,9 @@ In quick search:
 | Key | |
 |---|---|
 | Up, Down, Page Up, Page Down | Mark another row |
-| Enter | Open it, or copy the answer of a sum |
+| Enter | Open it, or copy the answer |
 | Ctrl+Enter | Show it in its folder |
-| Ctrl+C | Copy its path |
+| Ctrl+C | Copy its path, address or answer |
 | Delete, before anything is typed | Take it off the list of things you opened |
 | Esc, or Alt+Space again | Close |
 
@@ -128,12 +148,19 @@ administrator.
 **Privacy:** the index holds the names, sizes and dates of all files, also of those in folders you
 can't open. It doesn't hold their contents. Only the account that installed it and administrators
 can read it. Quick search keeps a list of the last 200 things you opened with it in
-`%LOCALAPPDATA%\Fast Explorer\recent.txt`, which you can delete. Nothing is sent anywhere.
+`%LOCALAPPDATA%\Fast Explorer\recent.txt`, which you can delete.
+
+Fast Explorer goes online for one thing: when you ask about money and the exchange rates it has are more
+than 12 hours old, it downloads the day's list. What you typed is not part of that. The list comes from the
+public-domain [currency-api](https://github.com/fawazahmed0/exchange-api), or from the European Central
+Bank when that can't be reached, and is kept in `rates.txt` in the same folder. They are the
+day's general rates, not what a bank will charge you. Web searches are sent only when you press Enter on them, by
+your browser.
 
 | Folder | |
 |---|---|
 | `index/` | File table, index format, changes and search. No Windows calls, so its tests run anywhere. |
-| `model/` | Folder rows, sorting, paths, sums and what was opened before |
+| `model/` | Folder rows, sorting, paths, the answers of quick search and what was opened before |
 | `winapi/` | Windows declarations both programs use |
 | `indexer/` | `fx-indexer.exe` |
 | `app/` | `fx.exe` |

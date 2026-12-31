@@ -1,0 +1,395 @@
+/// Answers questions about days and about the time elsewhere: `days until 25 dec`,
+/// `30 days from today`, `time in tokyo`, `5pm est in ist`.
+namespace model
+
+/// What the clock and the settings of this PC say. `day` counts from 1 January 1970, `minute` from
+/// midnight, and `offset` is how many minutes the time here is ahead of UTC.
+@derive(Copy)
+pub struct Now { day: i64, minute: i64 = 0, offset: i64 = 0, day_first: bool = true, half_days: bool = true }
+
+@derive(Copy)
+struct Day { y: i64, m: i64, d: i64 }
+
+pub fn day_number(y: i64, m: i64, d: i64) -> i64 {
+    // Years that start in March have their extra day at the end.
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = (if year >= 0 { year } else { year - 399 }) / 400
+    let part = year - era * 400
+    let days = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d - 1
+    era * 146097 + part * 365 + part / 4 - part / 100 + days - 719468
+}
+
+fn day_at(number: i64) -> Day {
+    let n = number + 719468
+    let era = (if n >= 0 { n } else { n - 146096 }) / 146097
+    let part = n - era * 146097
+    let year = (part - part / 1460 + part / 36524 - part / 146096) / 365
+    let days = part - (365 * year + year / 4 - year / 100)
+    let month = (5 * days + 2) / 153
+    let m = if month < 10 { month + 3 } else { month - 9 }
+    Day { y: year + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d: days - (153 * month + 2) / 5 + 1 }
+}
+
+priv fn days_in(y: i64, m: i64) -> i64 { if m == 12 { 31 } else { day_number(y, m + 1, 1) - day_number(y, m, 1) } }
+
+priv const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// 0 is Monday; 1 January 1970 was a Thursday.
+priv fn weekday(number: i64) -> i64 { ((number + 3) % 7 + 7) % 7 }
+
+fn long_day(number: i64) -> str {
+    let d = day_at(number)
+    "${WEEKDAYS[weekday(number).to_u64()]}, ${d.d} ${month_name(d.m.to_u64())} ${d.y}"
+}
+
+/// A text in words, numbers and signs: `dec 25, 2027` gives `dec`, `25` and `2027`.
+priv fn parts_of(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let one: Vec<u8> = []
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { text[i] } else { 32 }
+        let splits = b == ' ' || b == ',' || b == '/' || b == '-' || b == '.'
+        let turns = one.len() > 0 && !splits && is_digit(one[one.len() - 1]) != is_digit(b)
+        if (splits || turns) && one.len() > 0 {
+            out.push(one.clone())
+            one.clear()
+        }
+        if !splits { one.push(b) }
+    }
+    out
+}
+
+/// A number of up to four digits.
+priv fn small_number(text: [u8]) -> Option<i64> {
+    if text.len() == 0 || text.len() > 4 { return .None }
+    let v: i64 = 0
+    for b in text {
+        if !is_digit(b) { return .None }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn month_of(word: [u8]) -> Option<i64> {
+    if word.len() < 3 { return .None }
+    if word == b"sept" { return .Some(9) }
+    for i in 0..12u64 {
+        let name = index.fold_ascii(std.bytes.of_str(month_name(i + 1)))
+        if name.view_of() == word || word.len() == 3 && begins(name, word) { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+priv fn weekday_of(word: [u8]) -> Option<i64> {
+    if word.len() < 3 { return .None }
+    for i in 0..7u64 {
+        let name = index.fold_ascii(std.bytes.of_str(WEEKDAYS[i]))
+        if name.view_of() == word || word.len() <= 4 && begins(name, word) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// A day that was found in a text. `whole` ones have a year, the others come round every year.
+@derive(Copy)
+priv struct Found { day: i64, whole: bool }
+
+priv const FEASTS: [(str, i64, i64); 7] = [
+    ("christmas eve", 12, 24), ("christmas|xmas|christmas day", 12, 25), ("new year's eve|new years eve", 12, 31), ("new year|new years|new year's|new year's day|new years day", 1, 1)
+    ("valentine's day|valentines day|valentines", 2, 14), ("halloween", 10, 31), ("women's day|womens day", 3, 8)
+]
+
+priv fn day_in(text: [u8], now: Now) -> Option<Found> {
+    let q = trim_spaces(text)
+    if q == b"today" || q == b"now" { return .Some(Found { day: now.day, whole: true }) }
+    if q == b"tomorrow" { return .Some(Found { day: now.day + 1, whole: true }) }
+    if q == b"yesterday" { return .Some(Found { day: now.day - 1, whole: true }) }
+    if q == b"day after tomorrow" || q == b"the day after tomorrow" { return .Some(Found { day: now.day + 2, whole: true }) }
+    let here = day_at(now.day)
+    for (names, m, d) in FEASTS { if is_named(names, q) { return .Some(Found { day: day_number(here.y, m, d), whole: false }) } }
+
+    let p = parts_of(q)
+    // next friday
+    let back = p.len() == 2 && p[0] == b"last"
+    if p.len() == 1 || p.len() == 2 && (back || p[0] == b"next" || p[0] == b"this" || p[0] == b"coming") {
+        if weekday_of(p[p.len() - 1]) is .Some(w) {
+            let ahead = (w - weekday(now.day) + 7) % 7
+            if ahead == 0 { ahead = 7 }
+            return .Some(Found { day: if back { now.day + ahead - 7 - (if ahead == 7 { 7 } else { 0 }) } else { now.day + ahead }, whole: true })
+        }
+    }
+    // The st of 1st and the of in "1st of may" say nothing.
+    let rest: Vec<Vec<u8>> = []
+    for one in p { if !is_named("st|nd|rd|th|of", one) || rest.len() == 0 { rest.push(one.clone()) } }
+    if rest.len() < 1 || rest.len() > 3 { return .None }
+    let y: i64 = 0
+    let m: i64 = 0
+    let d: i64 = 0
+    let numbers: Vec<i64> = []
+    let lens: Vec<u64> = []
+    for one in rest {
+        if month_of(one) is .Some(n) {
+            if m != 0 { return .None }
+            m = n
+        } else {
+            numbers.push(small_number(one)?)
+            lens.push(one.len())
+        }
+    }
+    if m != 0 {
+        // 25 dec, dec 25 2027, december 2027
+        if numbers.len() == 0 { d = 1 } else if lens[0] == 4 {
+            y = numbers[0]
+            d = if numbers.len() > 1 { numbers[1] } else { 1 }
+        } else {
+            d = numbers[0]
+            if numbers.len() > 1 { y = whole_year(numbers[1], lens[1]) }
+        }
+    } else {
+        // Only numbers need signs between them, as in 25/12/2027.
+        if q.contains(32) || numbers.len() < 2 { return .None }
+        if lens[0] == 4 {
+            if numbers.len() != 3 { return .None }
+            y = numbers[0]
+            m = numbers[1]
+            d = numbers[2]
+        } else {
+            let first = now.day_first && numbers[1] <= 12 || numbers[0] > 12
+            d = if first { numbers[0] } else { numbers[1] }
+            m = if first { numbers[1] } else { numbers[0] }
+            if numbers.len() == 3 { y = whole_year(numbers[2], lens[2]) }
+        }
+    }
+    let whole = y != 0
+    if !whole { y = here.y }
+    if y < 1000 || m < 1 || m > 12 || d < 1 || d > days_in(y, m) && !(!whole && m == 2 && d == 29) { return .None }
+    .Some(Found { day: day_number(y, m, d), whole })
+}
+
+priv fn whole_year(y: i64, digits: u64) -> i64 { if digits == 2 { if y < 70 { 2000 + y } else { 1900 + y } } else { y } }
+
+/// The next time a day comes round, or with `back` the last time.
+priv fn nearest(f: Found, now: Now, back: bool) -> i64 {
+    if f.whole { return f.day }
+    let d = day_at(f.day)
+    if back && f.day > now.day { return day_number(d.y - 1, d.m, d.d) }
+    if !back && f.day < now.day { return day_number(d.y + 1, d.m, d.d) }
+    f.day
+}
+
+/// `30 days`, `2 weeks`, `3 months`: how many days and how many months.
+priv fn span_in(text: [u8]) -> Option<(i64, i64)> {
+    let r = Reader { text: text.to_vec() }
+    let v = r.sum()
+    if r.bad || v != std.f64.floor(v) || v < 0.0 || v > 100000.0 { return .None }
+    let n = v.to_i64()
+    let word = trim_spaces(r.text[r.at..r.text.len()])
+    if is_named("day|days", word) { return .Some((n, 0)) }
+    if is_named("week|weeks", word) { return .Some((n * 7, 0)) }
+    if is_named("month|months", word) { return .Some((0, n)) }
+    if is_named("year|years", word) { return .Some((0, n * 12)) }
+    .None
+}
+
+priv fn move_day(day: i64, span: (i64, i64), times: i64) -> i64 {
+    let d = day_at(day)
+    let months = d.y * 12 + d.m - 1 + span.1 * times
+    let y = months / 12
+    let m = months % 12 + 1
+    let last = days_in(y, m)
+    day_number(y, m, if d.d > last { last } else { d.d }) + span.0 * times
+}
+
+priv fn count_days(n: i64) -> str { "${fixed_text(n.to_f64(), 0, 1)} ${if n == 1 { "day" } else { "days" }}" }
+
+/// `in 12 days`, `3 days ago`
+priv fn how_far(day: i64, now: Now) -> str {
+    let n = day - now.day
+    if n == 0 { "today" } else if n > 0 { "in ${count_days(n)}" } else { "${count_days(-n)} ago" }
+}
+
+priv fn day_answer(day: i64, now: Now, late: bool) -> Answer { Answer { text: long_day(day), copy: long_day(day), detail: how_far(day, now), kind: "Date", late } }
+
+/// The answer to a question about days.
+pub fn answer_date(text: str, now: Now) -> Option<Answer> {
+    let q = plain_question(text)
+    if is_named("today|today's date|todays date|date today|the date|the date today|day is it|day is today|the day today|what day is it|what day is today", q) {
+        return .Some(Answer { text: long_day(now.day), copy: long_day(now.day), detail: "today", kind: "Date" })
+    }
+    for say in ["how many ", "number of ", "how long ", "time "] {
+        if begins(q, std.bytes.of_str(say)) {
+            q = q[say.len()..q.len()].to_vec()
+            if say == "how long " || say == "time " {
+                let days = std.bytes.of_str("days ")
+                days.append_copy(q)
+                q = move days
+            }
+            break
+        }
+    }
+    let weeks = begins(q, b"weeks ")
+    if begins(q, b"days ") || weeks {
+        let rest = q[if weeks { 6 } else { 5 }..q.len()].to_vec()
+        // days between 1 jan and 15 feb
+        for (start, middle) in [("between ", " and "), ("from ", " to "), ("from ", " until "), ("from ", " till ")] {
+            if !begins(rest, std.bytes.of_str(start)) { continue }
+            let .Some(at) = place_of(rest, std.bytes.of_str(middle), 0) else { continue }
+            let a = nearest(day_in(rest[start.len()..at], now)?, now, false)
+            let b = nearest(day_in(rest[at + middle.len()..rest.len()], now)?, now, false)
+            return .Some(Answer { text: length_text(if b > a { b - a } else { a - b }, weeks), copy: "${if b > a { b - a } else { a - b }}", detail: "${long_day(a)}  \u{2013}  ${long_day(b)}", kind: "Date" })
+        }
+        for (say, back) in [("until ", false), ("till ", false), ("to ", false), ("before ", false), ("since ", true), ("after ", true), ("it is to ", false), ("left until ", false), ("left till ", false), ("left to ", false), ("has it been since ", true)] {
+            if !begins(rest, std.bytes.of_str(say)) { continue }
+            let day = nearest(day_in(rest[say.len()..rest.len()], now)?, now, back)
+            let n = day - now.day
+            let count = if n < 0 { -n } else { n }
+            return .Some(Answer { text: length_text(count, weeks), copy: "$count", detail: if (n < 0) != back && n != 0 { "${long_day(day)}  ·  ${how_far(day, now)}" } else { long_day(day) }, kind: "Date" })
+        }
+        return .None
+    }
+    // 30 days from today, 2 weeks before 25 dec, today + 30 days
+    for (say, times) in [(" from ", 1i64), (" after ", 1i64), (" before ", -1i64)] {
+        let words = std.bytes.of_str(say)
+        let .Some(at) = place_of(q, words, 0) else { continue }
+        let .Some(span) = span_in(q[0..at]) else { continue }
+        return .Some(day_answer(move_day(nearest(day_in(q[at + words.len()..q.len()], now)?, now, false), span, times), now, false))
+    }
+    if q.len() > 4 && q[q.len() - 4..q.len()] == b" ago" { if span_in(q[0..q.len() - 4]) is .Some(span) { return .Some(day_answer(move_day(now.day, span, -1), now, false)) } }
+    if begins(q, b"in ") { if span_in(q[3..q.len()]) is .Some(span) { return .Some(day_answer(move_day(now.day, span, 1), now, false)) } }
+    let i = q.len()
+    while i > 0 {
+        i -= 1
+        if q[i] != '+' && !(q[i] == '-' && i > 0 && q[i - 1] == ' ') { continue }
+        let .Some(span) = span_in(q[i + 1..q.len()]) else { continue }
+        let .Some(start) = day_in(q[0..i], now) else { continue }
+        return .Some(day_answer(move_day(nearest(start, now, false), span, if q[i] == '+' { 1 } else { -1 }), now, false))
+    }
+    // what day is 25 dec 2027
+    let asked = false
+    for say in ["day is ", "day was ", "day will be ", "day of ", "weekday of ", "weekday is ", "date is ", "date was ", "what day is ", "what day was ", "which day is ", "what date is ", "when is "] {
+        if begins(q, std.bytes.of_str(say)) {
+            q = q[say.len()..q.len()].to_vec()
+            asked = true
+            break
+        }
+    }
+    let f = day_in(q, now)?
+    // "may" and "friday" are too little to go by, 12-3 is a sum, and "march 12" may be a file.
+    if !asked && !f.whole && (parts_of(q).len() < 2 || is_digit(q[q.len() - 1]) && is_digit(q[0])) || !asked && parts_of(q).len() == 1 && !is_named("tomorrow|yesterday", q) { return .None }
+    .Some(day_answer(nearest(f, now, false), now, !asked && !is_named("tomorrow|yesterday|day after tomorrow", q)))
+}
+
+priv fn length_text(days: i64, weeks: bool) -> str {
+    if !weeks { return count_days(days) }
+    let whole = days / 7
+    let rest = days % 7
+    let text = "$whole ${if whole == 1 { "week" } else { "weeks" }}"
+    if rest == 0 { text } else { "$text ${count_days(rest)}" }
+}
+
+// ---- the time elsewhere ----
+
+/// A place with its own time. `zone` is what Windows calls it.
+pub struct Place { name: str, names: str, zone: str }
+
+/// A question about the time: `at` is a time of day at `from`, or nothing for now. A place of 0 is
+/// here, and others count from 1.
+@derive(Copy)
+pub struct TimeAsk { at: Option<i64>, from: u64, to: u64 }
+
+priv fn place_named(word: [u8]) -> Option<u64> {
+    let q = trim_spaces(word)
+    if q.len() > 5 && q[q.len() - 5..q.len()] == b" time" { q = q[0..q.len() - 5].to_vec() }
+    if begins(q, b"the ") { q = q[4..q.len()].to_vec() }
+    if is_named("here|local|my|my place|home|my city", q) { return .Some(0) }
+    for i in 0..PLACES.len() { if is_named(PLACES[i].names, q) { return .Some(i + 1) } }
+    .None
+}
+
+/// A time of day at the start of a text, in minutes, and what comes after it: `5pm`, `17:30`, `noon`.
+priv fn clock_in(text: [u8]) -> Option<(i64, Vec<u8>)> {
+    if begins(text, b"noon ") { return .Some((720, trim_spaces(text[5..text.len()]))) }
+    if begins(text, b"midnight ") { return .Some((0, trim_spaces(text[9..text.len()]))) }
+    let at: u64 = 0
+    let hours: i64 = 0
+    while at < text.len() && at < 2 && is_digit(text[at]) {
+        hours = hours * 10 + (text[at] - '0').to_i64()
+        at += 1
+    }
+    if at == 0 || at == text.len() { return .None }
+    let minutes: i64 = 0
+    let clear = false
+    if (text[at] == ':' || text[at] == '.') && at + 2 < text.len() && is_digit(text[at + 1]) && is_digit(text[at + 2]) {
+        minutes = (text[at + 1] - '0').to_i64() * 10 + (text[at + 2] - '0').to_i64()
+        clear = text[at] == ':'
+        at += 3
+    }
+    while at < text.len() && text[at] == ' ' { at += 1 }
+    for (word, later) in [("am", 0i64), ("a.m.", 0i64), ("pm", 12i64), ("p.m.", 12i64)] {
+        let w = std.bytes.of_str(word)
+        if !begins(text[at..text.len()], w) || at + w.len() < text.len() && is_letter(text[at + w.len()]) { continue }
+        if hours < 1 || hours > 12 { return .None }
+        hours = hours % 12 + later
+        clear = true
+        at += w.len()
+        break
+    }
+    if !clear || hours > 23 || minutes > 59 { return .None }
+    .Some((hours * 60 + minutes, trim_spaces(text[at..text.len()])))
+}
+
+/// What time is asked for, when it is one.
+pub fn ask_time(text: str) -> Option<TimeAsk> {
+    let q = plain_question(text)
+    for say in ["time is it in ", "what time is it in ", "the time in ", "the current time in ", "current time in ", "time now in ", "time right now in ", "time in ", "time at ", "time "] {
+        if begins(q, std.bytes.of_str(say)) { return .Some(TimeAsk { at: .None, from: 0, to: place_named(q[say.len()..q.len()])? }) }
+    }
+    if is_named("time is it|what time is it|the time|current time", q) { return .Some(TimeAsk { at: .None, from: 0, to: 0 }) }
+    for say in [" time", " time now", " current time"] {
+        let w = std.bytes.of_str(say)
+        if q.len() > w.len() && q[q.len() - w.len()..q.len()] == w && !is_digit(q[0]) { return .Some(TimeAsk { at: .None, from: 0, to: place_named(q[0..q.len() - w.len()])? }) }
+    }
+    let (at, rest) = clock_in(q)?
+    // 5pm in tokyo
+    for say in ["in ", "to "] { if begins(rest, std.bytes.of_str(say)) { return .Some(TimeAsk { at: .Some(at), from: 0, to: place_named(rest[3..rest.len()])? }) } }
+    // 5pm est in ist
+    for say in [" in ", " to "] {
+        let w = std.bytes.of_str(say)
+        if place_of(rest, w, 0) is .Some(i) { return .Some(TimeAsk { at: .Some(at), from: place_named(rest[0..i])?, to: place_named(rest[i + w.len()..rest.len()])? }) }
+    }
+    .Some(TimeAsk { at: .Some(at), from: place_named(rest)?, to: 0 })
+}
+
+/// The answer, with how far the two places are ahead of UTC now, in minutes.
+pub fn answer_time(ask: TimeAsk, now: Now, from: i64, to: i64) -> Answer {
+    let ahead = to - from
+    let start = ask.at ?? now.minute
+    let at = start + ahead
+    let days: i64 = if at < 0 { -1 } else { at / 1440 }
+    let shown = clock_text(at - days * 1440, now)
+    let day = now.day + days
+    // The day there may not be the one here: now in Tokyo it can be tomorrow.
+    let text = if ask.at is .None { "$shown, ${long_day(day)}" } else if days == 0 { shown.clone() } else { "$shown the ${if days > 0 { "next" } else { "previous" }} day" }
+    let detail = place_name(ask.to)
+    if ask.at is .Some(_) { detail = "$detail  ·  ${clock_text(start, now)} ${lower_here(ask.from)}" } else if ask.to != 0 {
+        let gap = if ahead < 0 { -ahead } else { ahead }
+        let size = "${gap / 60} ${if gap / 60 == 1 { "hour" } else { "hours" }}"
+        if gap % 60 != 0 { size = if gap < 60 { "$gap minutes" } else { "$size ${gap % 60} minutes" } }
+        detail = if gap == 0 { "$detail  ·  the same as here" } else { "$detail  ·  $size ${if ahead > 0 { "ahead" } else { "behind" }}" }
+    }
+    Answer { text, copy: shown, detail, kind: "Time" }
+}
+
+pub fn zone_of(place: u64) -> str { if place == 0 { "" } else { PLACES[place - 1].zone.clone() } }
+
+priv fn place_name(place: u64) -> str { if place == 0 { "Here" } else { PLACES[place - 1].name.clone() } }
+
+priv fn lower_here(place: u64) -> str { if place == 0 { "here" } else { "in ${PLACES[place - 1].name}" } }
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn clock_text(minute: i64, now: Now) -> str {
+    let h = minute / 60
+    let m = two_digits(minute % 60)
+    if !now.half_days { return "${two_digits(h)}:$m" }
+    "${if h % 12 == 0 { 12 } else { h % 12 }}:$m ${if h < 12 { "AM" } else { "PM" }}"
+}
