@@ -86,3 +86,24 @@ test "a row knows its own folder" {
     l.add(b("b.txt"), 32, 1, 1)
     assert text_of(l.path_of(0)) == r"C:\x\deep\a.txt" && text_of(l.path_of(1)) == r"C:\x\b.txt"
 }
+
+test "results from several folders can be put together" {
+    let a = Listing.of(.Results, [])
+    let at = a.keep(b(r"C:\One"))
+    a.add_from(at, 6, b("x.txt"), 0, 1, 1)
+    let c = Listing.of(.Results, [])
+    let there = c.keep(b(r"D:\Two"))
+    c.add_from(there, 6, b("y.txt"), 0, 2, 2)
+    c.add_from(there, 6, b("z.txt"), 0, 3, 3)
+    a.append(c)
+    assert a.len() == 3
+    assert a.path_of(0) == b(r"C:\One\x.txt")
+    assert a.path_of(1) == b(r"D:\Two\y.txt")
+    assert a.path_of(2) == b(r"D:\Two\z.txt")
+    a.put_at(0, b(r"E:\Three\Four"), b("w.txt"))
+    assert a.path_of(0) == b(r"E:\Three\Four\w.txt")
+    let d = Listing.of(.Results, [])
+    d.copy_row(a, 2)
+    assert d.path_of(0) == b(r"D:\Two\z.txt")
+    assert d.rows[0].size == 3
+}

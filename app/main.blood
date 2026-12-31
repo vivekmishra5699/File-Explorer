@@ -15,7 +15,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs } {
             map: share_map(std.ReadMap.empty())
         }
         let state = make_window(mut f)
-        let a = App { f, state, names: Names.in_folder(options.index) }
+        let a = App { f, state, names: Names.in_folder(options.index), seek: Seeking.idle(0) }
         read_settings(mut a)
         use_icons(a)
         let _ = Ui.place(f.top, 0, 0, 0, f.px(1100), f.px(680), 0x16)
@@ -92,6 +92,9 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
     let looks: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let shell: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let files: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let quests: std.sync.Channel<Quest> = std.sync.Channel.new(0)
+    // The search through folders that is wanted now. The threads look at it to know when to stop.
+    let current = std.sync.Atomic.new<u64>(0)
     let news: std.sync.Channel<News> = std.sync.Channel.new(0)
     scope {
         let w1 = fork { work(desk, folders, news) }
@@ -101,6 +104,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
         // Two, so a long copy doesn't hold up a rename.
         let w5 = fork { work(desk, files, news) }
         let w6 = fork { work(desk, files, news) }
+        let w7 = fork { seek_work(desk, quests, news, current) }
         // SW_SHOWNORMAL
         let _ = Ui.show(a.f.top, 1)
         let open = true
@@ -115,6 +119,8 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
             a.catch_up()
             a.follow_names()
             a.settle()
+            current.store(a.seek.serial, .Relaxed)
+            if a.due_seek() is .Some(q) { let _ = quests.try_send(q.clone()) }
             let errands = a.errands.clone()
             a.errands.clear()
             for e in errands {
@@ -132,24 +138,28 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
         std.sync.Channel.close(looks)
         std.sync.Channel.close(shell)
         std.sync.Channel.close(files)
+        current.store(0, .Relaxed)
+        std.sync.Channel.close(quests)
         w1.join_ok()
         w2.join_ok()
         w3.join_ok()
         w4.join_ok()
         w5.join_ok()
         w6.join_ok()
+        w7.join_ok()
     }
     std.sync.Channel.release(move folders)
     std.sync.Channel.release(move trees)
     std.sync.Channel.release(move looks)
     std.sync.Channel.release(move shell)
     std.sync.Channel.release(move files)
+    std.sync.Channel.release(move quests)
     std.sync.Channel.release(move news)
 }
 
 /// Waits for something to happen and hands one message to the window. Returns false when the
 /// window is gone.
-priv fn pump(mut a: App) -> bool needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+priv fn pump(mut a: App) -> bool needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
     if a.errands.len() > 0 { return true }
     let handles: Vec<u64> = if a.watch != 0 && a.stale_since == 0 { [a.watch] } else { [] }
     // QS_ALLINPUT, MWMO_INPUTAVAILABLE

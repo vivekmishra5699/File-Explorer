@@ -4,6 +4,8 @@ namespace model
 pub const ATTR_HIDDEN: u32 = 2
 pub const ATTR_SYSTEM: u32 = 4
 pub const ATTR_FOLDER: u32 = 16
+/// Points to another place, such as a junction or a symbolic link.
+pub const ATTR_LINK: u32 = 0x400
 
 @derive(Copy, Eq)
 pub enum Kind {
@@ -66,6 +68,31 @@ pub fn Listing.add(mut l: Listing, name: [u8], attrs: u32, size: u64, mtime: u64
 pub fn Listing.add_from(mut l: Listing, place_at: u32, place_len: u32, name: [u8], attrs: u32, size: u64, mtime: u64) {
     let at = l.keep(name)
     l.rows.push(Row { name_at: at, name_len: name.len().to_u32(), place_at, place_len, attrs, size, mtime })
+}
+
+/// Adds all rows of `more`, whose rows name their own folders.
+pub fn Listing.append(mut l: Listing, more: Listing) {
+    let base = l.text.len().to_u32()
+    l.text.push_bytes(more.text)
+    for r in more.rows { l.rows.push(Row { name_at: r.name_at + base, name_len: r.name_len, place_at: r.place_at + base, place_len: r.place_len, attrs: r.attrs, size: r.size, mtime: r.mtime }) }
+}
+
+/// Gives a row another folder and name.
+pub fn Listing.put_at(mut l: Listing, i: u64, place: [u8], name: [u8]) {
+    let place_at = l.keep(place)
+    let name_at = l.keep(name)
+    l.rows[i].place_at = place_at
+    l.rows[i].place_len = place.len().to_u32()
+    l.rows[i].name_at = name_at
+    l.rows[i].name_len = name.len().to_u32()
+}
+
+/// Adds a copy of row `i` of `other`.
+pub fn Listing.copy_row(mut l: Listing, other: Listing, i: u64) {
+    let place = other.place(i)
+    let at = l.keep(place)
+    let r = other.rows[i]
+    l.add_from(at, place.len().to_u32(), other.name(i), r.attrs, r.size, r.mtime)
 }
 
 priv fn piece(text: [u8], at: u32, len: u32) -> [u8] from { text } { text[at.to_u64()..at.to_u64() + len.to_u64()] }

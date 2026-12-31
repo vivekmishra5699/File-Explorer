@@ -1,0 +1,110 @@
+/// Finding a phrase inside files: which files are worth reading, how their text is stored, and the
+/// scan itself. Reading the files is up to the caller.
+namespace index
+
+/// How the text in a file is stored.
+@derive(Copy, Eq)
+pub enum Coding { Bytes, Wide, WideSwapped, NotText }
+
+/// What to look for, ready for each way text is stored.
+pub struct Phrase {
+    /// Lower-case spellings. More than one when letters beyond ASCII have upper-case forms.
+    bytes: Vec<Vec<u8>>
+    wide: Vec<Vec<u8>>
+    swapped: Vec<Vec<u8>>
+}
+
+/// The whole text counts as one phrase, spaces included.
+pub fn Phrase.of(text: str) -> Phrase {
+    let forms: Vec<Vec<u8>> = []
+    for form in [text.clone(), text.lower(), text.upper()] {
+        let folded = fold_ascii(std.bytes.of_str(form))
+        if !forms.contains(folded) { forms.push(folded) }
+    }
+    let wide: Vec<Vec<u8>> = []
+    let swapped: Vec<Vec<u8>> = []
+    for f in forms {
+        let (a, b) = two_byte(f)
+        wide.push(a)
+        swapped.push(b)
+    }
+    Phrase { bytes: move forms, wide: move wide, swapped: move swapped }
+}
+
+/// The text as UTF-16 bytes, low byte first and high byte first.
+priv fn two_byte(text: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let low: Vec<u8> = []
+    let high: Vec<u8> = []
+    for u in (try std.utf16.wtf8_to_utf16(text)).ok() ?? [] {
+        let a = (u & 0xFF).to_u8()
+        let b = (u >> 8).to_u8()
+        low.push(a)
+        low.push(b)
+        high.push(b)
+        high.push(a)
+    }
+    // The scan compares lower-cased bytes.
+    (fold_ascii(low), fold_ascii(high))
+}
+
+/// Bytes to keep from one piece of a file for the next, so a phrase across the cut is found.
+pub fn Phrase.carry(p: Phrase) -> u64 {
+    let most: u64 = 1
+    for f in [p.bytes.clone(), p.wide.clone()] { for x in f { if x.len() > most { most = x.len() } } }
+    most - 1
+}
+
+pub fn Phrase.is_in(p: Phrase, piece: [u8], how: Coding) -> bool {
+    match how {
+        .NotText => return false
+        .Bytes => for f in p.bytes { if holds_folded(piece, f) { return true } }
+        .Wide => for f in p.wide { if holds_folded(piece, f) { return true } }
+        .WideSwapped => for f in p.swapped { if holds_folded(piece, f) { return true } }
+    }
+    false
+}
+
+/// `hay` contains `needle`, which is lower case already. Looks at 32 bytes at a time for the first
+/// and last byte of the needle.
+pub fn holds_folded(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    let k = needle.len() - 1
+    let first = std.simd.u8x32.splat(needle[0])
+    let last = std.simd.u8x32.splat(needle[k])
+    let i: u64 = 0
+    while i + k + 32 <= hay.len() {
+        let a = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(hay, i))
+        let b = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(hay, i + k))
+        let mask: u32 = std.simd.boolx32.bitmask((a == first) & (b == last))
+        while mask != 0 {
+            if starts_with_folded(hay[i + mask.trailing_zeros().to_u64()..], needle) { return true }
+            mask = mask & (mask - 1)
+        }
+        i += 32
+    }
+    contains_folded(hay[i..], needle)
+}
+
+/// How a file that starts with `start` stores its text. A zero byte near the start means the file
+/// isn't text, except in UTF-16, which says so with its first two bytes.
+pub fn coding_of(start: [u8]) -> Coding {
+    if start.len() >= 2 && start[0] == 0xFF && start[1] == 0xFE { return .Wide }
+    if start.len() >= 2 && start[0] == 0xFE && start[1] == 0xFF { return .WideSwapped }
+    let look = if start.len() < 8192 { start.len() } else { 8192 }
+    if std.bytes.find_byte(start, 0, look, 0) < look { .NotText } else { .Bytes }
+}
+
+/// Kinds of files that never hold plain text, so they needn't be opened.
+const NEVER_TEXT: str = "exe dll sys ocx cpl scr msi msix cab cat mui pdb lib obj o a so dylib pyc pyd class jar war apk aab dex
+zip rar 7z gz tgz bz2 xz zst lz4 tar iso img vhd vhdx vmdk wim esd pack
+jpg jpeg png gif bmp ico cur webp heic heif avif tif tiff psd raw cr2 nef arw dng
+mp3 wav flac aac ogg opus m4a wma mid mp4 mkv avi mov wmv webm flv m4v mpg mpeg 3gp
+ttf otf woff woff2 eot fon ttc pdf docx xlsx pptx doc xls ppt odt ods odp epub mobi
+db sqlite sqlite3 mdb accdb ldb etl evtx dmp node wasm rlib rmeta gguf safetensors onnx pt pth npy npz parquet"
+
+pub fn never_text() -> Set<Vec<u8>> {
+    let out: Set<Vec<u8>> = Set.new()
+    for word in NEVER_TEXT.split_whitespace() { let _ = out.insert(std.bytes.of_str(word)) }
+    out
+}

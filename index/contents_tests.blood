@@ -1,0 +1,73 @@
+namespace index
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// `text` as UTF-16 with its mark in front.
+priv fn as_wide(text: str, swapped: bool) -> Vec<u8> {
+    let out: Vec<u8> = if swapped { [0xFE, 0xFF] } else { [0xFF, 0xFE] }
+    for u in (try std.utf16.wtf8_to_utf16(bytes(text))).ok() ?? [] {
+        let a = (u & 0xFF).to_u8()
+        let b = (u >> 8).to_u8()
+        if swapped { out.push(b); out.push(a) } else { out.push(a); out.push(b) }
+    }
+    out
+}
+
+test "the fast scan agrees with the plain one at every length and place" {
+    let rng: u64 = 12345
+    for round in 0..4000u64 {
+        let hay: Vec<u8> = []
+        rng = (rng * 48271 + round) % 2147483647 + 1
+        let n = rng % 150
+        for i in 0..n {
+            rng = (rng * 48271 + i) % 2147483647 + 1
+            hay.push("abAB"[(rng >> 7) % 4..(rng >> 7) % 4 + 1].byte(0))
+        }
+        let needle: Vec<u8> = []
+        for i in 0..round % 9 + 1 { needle.push(if (round >> (i % 12)) & 1 == 0 { 'a' } else { 'b' }) }
+        assert holds_folded(hay, needle) == contains_folded(hay, needle)
+    }
+}
+
+test "a phrase is found at the very end and not past it" {
+    for n in 0..100u64 {
+        let hay: Vec<u8> = Vec.filled(n, '.')
+        hay.push_bytes(b"NeeDle")
+        assert holds_folded(hay, b"needle")
+        assert !holds_folded(hay[0..hay.len() - 1], b"needle")
+        assert !holds_folded(hay, b"needle.")
+    }
+}
+
+test "upper and lower case letters beyond ASCII are the same" {
+    for typed in ["École Été", "école été", "ÉCOLE ÉTÉ"] {
+        let p = Phrase.of(typed)
+        assert p.is_in(bytes("dans l'école été 2024"), .Bytes)
+        assert p.is_in(bytes("DANS L'ÉCOLE ÉTÉ 2024"), .Bytes)
+        assert !p.is_in(bytes("dans l'ecole ete"), .Bytes)
+    }
+}
+
+test "UTF-16 text is found either way round" {
+    let p = Phrase.of("hello wörld")
+    for swapped in [false, true] {
+        let text = as_wide("Say HELLO WÖRLD twice", swapped)
+        assert coding_of(text) == (if swapped { Coding.WideSwapped } else { Coding.Wide })
+        assert p.is_in(text, coding_of(text))
+        assert !Phrase.of("hello moon").is_in(text, coding_of(text))
+    }
+    assert p.carry() == 21
+}
+
+test "files with zero bytes aren't text" {
+    assert coding_of(bytes("plain")) == Coding.Bytes
+    assert coding_of([]) == Coding.Bytes
+    assert coding_of([80, 75, 3, 4, 0, 1]) == Coding.NotText
+    assert !Phrase.of("pk").is_in([80, 75, 3, 4, 0, 1], .NotText)
+}
+
+test "program and picture files are never opened, source files are" {
+    let skip = never_text()
+    for e in ["exe", "jpg", "zip", "aab", "parquet"] { assert skip.contains(bytes(e)) }
+    for e in ["ts", "txt", "dat", "md", "blood", ""] { assert !skip.contains(bytes(e)) }
+}

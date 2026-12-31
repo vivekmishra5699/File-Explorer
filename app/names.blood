@@ -126,7 +126,7 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
         if a.open_names() {
             a.names.next_look = 0
             // The results on screen are numbers in the old index.
-            if a.searching() { a.run_search(false) }
+            if a.searching() && !(a.seeking() && a.seek.inside) { a.run_search(false) }
         }
     }
     if a.names.ready() && now >= a.names.next_look {
@@ -151,21 +151,37 @@ pub fn Names.sleep_ms(n: Names) -> u64 {
     if next <= now { 0 } else { (next - now) / MS + 1 }
 }
 
+/// Whether the index knows everything below a folder. It doesn't on network drives and sticks.
+priv fn App.is_indexed(a: App, path: Vec<u8>) -> bool {
+    if path.len() == 0 { return true }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    let known = match try index.Index.open(m.view_of()) {
+        .Err(_) => false
+        .Ok(ix) => !(index.find_path(ix, v.overlay, path) is .Lost)
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+    known
+}
+
 /// Runs the search in the box. `again` keeps the selection and place, for results that changed by
 /// themselves.
-pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, std.tasks.Tasks } {
+pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
     let text = a.text_in(a.f.search)
     let query = index.Query.parse(text)
     if query.is_empty() {
         a.leave_search()
         return
     }
-    if !a.names.ready() {
-        a.say("  The index isn't ready yet. It is made by the Fast Explorer indexer.")
+    let begun = std.perf.now_ns()
+    let where = Ui.send(a.f.scope, CB_GETCURSEL, 0, 0)
+    let path: Vec<u8> = if where == SCOPE_ALL { [] } else { a.tabs[a.now].path.clone() }
+    if where == SCOPE_INSIDE_FILES || !a.names.ready() || !a.is_indexed(path) {
+        a.plan_seek(text, path, where == SCOPE_INSIDE_FILES)
         return
     }
-    let begun = std.perf.now_ns()
-    let path: Vec<u8> = if Ui.send(a.f.scope, CB_GETCURSEL, 0, 0) == SCOPE_FOLDER { a.tabs[a.now].path.clone() } else { [] }
+    a.stop_seek()
     let keep = if again { a.selected_items() } else { [] }
     let v = a.take_view()
     let m = std.hot.box_take<std.ReadMap>(a.f.map)
@@ -193,6 +209,8 @@ pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, std.tasks.Tasks 
             same = again && hits == v.found
             v.found = move hits
             v.searching = true
+            v.seeking = false
+            v.hits = model.Listing.of(.Results, [])
             a.names.asked = .Some(Asked { query: query.clone(), inside: path.clone(), version: v.overlay.version })
         }
     }
@@ -262,17 +280,23 @@ priv fn App.leave_search(mut a: App) needs { Ui, Sys } {
     a.show_listing([], 0, false)
 }
 
-priv fn column_of(by: index.Rank) -> model.Column {
+pub fn column_of(by: index.Rank) -> model.Column {
     match by { .Name => .Name, .Place => .Place, .Modified => .Modified, .Type => .Type, .Size => .Size }
 }
 
 /// Orders the results by a clicked column: up, down, then best match first again.
-pub fn App.sort_found(mut a: App, column: model.Column) needs { Ui, Sys, std.tasks.Tasks } {
+pub fn App.sort_found(mut a: App, column: model.Column) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
     let by: index.Rank = match column { .Place => .Place, .Modified => .Modified, .Type => .Type, .Size => .Size, _ => .Name }
     let first = by is .Modified | .Size
     let next: Option<Ordered> = .Some(Ordered { by, down: first })
     if a.names.order is .Some(o) {
         if o.by == by { next = if o.down == first { .Some(Ordered { by, down: !first }) } else { .None } }
+    }
+    if a.seeking() {
+        // There is no best match to go back to: the third click starts over.
+        a.names.order = .Some(next ?? Ordered { by, down: first })
+        a.sort_hits()
+        return
     }
     a.names.order = next
     a.names.asked = .None

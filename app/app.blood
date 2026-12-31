@@ -73,6 +73,7 @@ pub struct App {
     /// The clipboard's number when cut files were pasted, or 0.
     cut_pasted: u32 = 0
     names: Names
+    seek: Seeking
 }
 
 const MS: u64 = 1_000_000
@@ -217,10 +218,13 @@ pub fn App.recount(mut a: App, layout: Layout) needs { Ui, Sys } {
 /// Shows the folder rows in the view, with `select` selected and the list scrolled to `scroll`. With
 /// `bring`, scrolls further when the first selected row would be out of sight.
 pub fn App.show_listing(mut a: App, select: Vec<Vec<u8>>, scroll: i64, bring: bool) needs { Ui, Sys } {
+    a.stop_seek()
     a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
     let drives = std.hot.with_box_mut<View, bool>(a.f.view) { mut v =>
         v.searching = false
+        v.seeking = false
         v.found = []
+        v.hits = model.Listing.of(.Results, [])
         v.listing.kind is .Drives
     }
     a.recount(if drives { .Drives } else { .Folder })
@@ -281,7 +285,7 @@ pub fn App.show_status(a: App) needs { Ui, Sys } {
     let total = a.row_count()
     let picked = Ui.send(a.f.list, LVM_GETSELECTEDCOUNT, 0, 0).to_u64()
     if picked == 0 && a.searching() {
-        a.show_found(total)
+        if a.seeking() { a.show_sought(total) } else { a.show_found(total) }
         return
     }
     let text = "  ${count_text(total)} ${if total == 1 { "item" } else { "items" }}"
@@ -819,6 +823,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
             let _ = Ui.send(a.f.list, LVM_REDRAWITEMS, top.to_u64(), top + page + 1)
         }
         .Failed { text } => a.complain(text)
+        .Found { serial, got, done } => a.sought(serial, got, done)
         .Operated { op, outcome, undoing } => {
             a.operated(op, outcome, undoing)
             if a.closing && a.busy == 0 { let _ = Ui.destroy(a.f.top) }
@@ -829,7 +834,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
 // ---- events ----
 
 /// Handles everything the callback noted down, and sends off the looks the list wanted.
-pub fn App.settle(mut a: App) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+pub fn App.settle(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
     loop {
         let events = std.hot.with_box_mut<Inbox, Vec<Event>>(a.f.inbox) { mut box =>
             let out = box.events.clone()
@@ -853,7 +858,7 @@ pub fn App.settle(mut a: App) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks 
     for w in wanted { a.errands.push(Errand { lane: .Looks, job: .Look(w.clone()) }) }
 }
 
-priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, std.tasks.Tasks } {
+priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
     match e.what {
         .Tool => match e.a {
             TOOL_BACK => a.go_back()
@@ -938,7 +943,7 @@ priv fn App.drag_split(mut a: App, message: u32, x: i32) needs { Ui } {
     }
 }
 
-priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys, std.tasks.Tasks } {
+priv fn App.sort_by_column(mut a: App, at: u64) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
     let columns = std.hot.with_box<View, Vec<model.Column>>(a.f.view) { v => v.columns.clone() }
     if at >= columns.len() { return }
     let column = columns[at]
@@ -1128,6 +1133,8 @@ priv fn App.patience_ms(a: App) -> u64 { 80 + a.read_ms * 5 }
 /// How long the main loop may sleep.
 pub fn App.sleep_ms(a: App) -> u32 {
     let ms = a.names.sleep_ms()
+    let soon = a.seek.sleep_ms()
+    if soon < ms { ms = soon }
     if a.stale_since != 0 && ms > 40 { ms = 40 }
     ms.to_u32()
 }

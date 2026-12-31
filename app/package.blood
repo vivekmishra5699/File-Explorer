@@ -18,7 +18,7 @@ Package {
             "SetWindowLongPtrW", "GetWindowLongPtrW", "SetFocus", "GetFocus", "SetCapture", "ReleaseCapture",
             "GetKeyState", "IsIconic", "GetDpiForWindow", "SetProcessDpiAwarenessContext", "SystemParametersInfoForDpi",
             "SetWindowTextW", "GetWindowTextW", "GetWindowTextLengthW", "MessageBoxW", "MessageBeep",
-            "CreatePopupMenu", "DestroyMenu", "InsertMenuW",
+            "GetCurrentThread", "SetThreadPriority", "CreatePopupMenu", "DestroyMenu", "InsertMenuW",
             "TrackPopupMenuEx", "OpenClipboard", "CloseClipboard", "EmptyClipboard", "SetClipboardData",
             "GetClipboardData", "IsClipboardFormatAvailable", "RegisterClipboardFormatW", "GetClipboardSequenceNumber",
             "GlobalAlloc", "GlobalLock", "GlobalUnlock", "DragQueryFileW", "CreateFontIndirectW", "DeleteObject", "SetWindowTheme", "CreateActCtxW", "ActivateActCtx", "LoadLibraryW",

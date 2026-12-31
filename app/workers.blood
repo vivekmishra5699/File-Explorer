@@ -23,6 +23,8 @@ pub enum News {
     Branch { node: u64, names: Vec<Vec<u8>> }
     Look { key: Vec<u8>, icon: i32, kind: str }
     Failed { text: str }
+    /// More results of a search through folders.
+    Found { serial: u64, got: Progress, done: bool }
     Operated { op: Op, outcome: Outcome, undoing: bool }
 }
 
@@ -64,6 +66,8 @@ pub fn read_folder(path: [u8], hidden: bool, system: bool) -> (model.Listing, u3
         let dots = data[FIND_NAME] == '.' && (data[FIND_NAME + 2] == 0 || data[FIND_NAME + 2] == '.' && data[FIND_NAME + 4] == 0)
         if !dots && shows(attrs, hidden, system) {
             let size = (std.bytes.load_u32_le(data, 28).to_u64() << 32) | std.bytes.load_u32_le(data, 32).to_u64()
+            // Cloud folders carry the mark of links too, but only links have a tag with this bit.
+            if (attrs & model.ATTR_LINK) != 0 && (std.bytes.load_u32_le(data, 36) & 0x2000_0000) == 0 { attrs = attrs & ~model.ATTR_LINK }
             out.add(found_name(data), attrs, size, std.bytes.load_u64_le(data, 20))
         }
         if winapi.Kernel.find_next(h, mut data) == 0 { break }
@@ -123,7 +127,7 @@ pub fn read_look(path: [u8], attrs: u32, by_type: bool) -> (i32, str) needs { Sy
 @derive(Copy)
 pub struct Desk { hwnd: u64 }
 
-priv fn tell(desk: Desk, news: std.sync.Channel<News>, move item: News) needs { Sys } {
+pub fn tell(desk: Desk, news: std.sync.Channel<News>, move item: News) needs { Sys } {
     let _ = news.try_send(move item)
     let _ = Sys.post(desk.hwnd, WM_NEWS, 0, 0)
 }

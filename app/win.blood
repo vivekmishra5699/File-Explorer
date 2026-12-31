@@ -335,6 +335,8 @@ pub shareable extern service Sys {
     fn copy_units(@ptr mut to: [u16], from: u64, n: u64) = "RtlMoveMemory"
     fn wide_len(at: u64) -> i32 = "lstrlenW"
     fn find_first(@ptr pattern: [u16], level: u32, @ptr mut data: [u8], search: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn this_thread() -> u64 = "GetCurrentThread"
+    fn set_priority(thread: u64, level: i32) -> i32 = "SetThreadPriority"
     fn watch_folder(@ptr path: [u16], deep: i32, what: u32) -> u64 = "FindFirstChangeNotificationW"
     fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
     fn free_space(@ptr path: [u16], mut mine: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"

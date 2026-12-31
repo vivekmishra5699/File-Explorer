@@ -378,7 +378,7 @@ pub fn App.renamed(mut a: App, row: u64, typed: Vec<u8>) needs { Ui } {
 }
 
 /// An operation is done: remember how to undo it, and select what it made.
-pub fn App.operated(mut a: App, op: Op, outcome: Outcome, undoing: bool) needs { Ui } {
+pub fn App.operated(mut a: App, op: Op, outcome: Outcome, undoing: bool) needs { Ui, Sys } {
     a.busy -= 1
     if !outcome.trouble.is_empty() { a.complain(outcome.trouble) }
     if op is .Move { .. } && outcome.made.len() > 0 { a.finish_cut() }
@@ -389,7 +389,10 @@ pub fn App.operated(mut a: App, op: Op, outcome: Outcome, undoing: bool) needs {
     let here = a.tabs[a.now].path.clone()
     let names: Vec<Vec<u8>> = []
     for p in outcome.made { if model.parent(p) is .Some(up) { if model.same_path(up, here) { names.push(model.leaf(p).to_vec()) } } }
-    if a.searching() { return }
+    if a.searching() {
+        a.mend_hits(op, outcome)
+        return
+    }
     let edit = op is .Make { .. } && names.len() == 1
     a.go(here, .Stay, names)
     if a.going is .Some(_) { a.edit_next = edit }

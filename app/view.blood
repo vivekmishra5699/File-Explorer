@@ -8,9 +8,12 @@ pub struct Want { key: Vec<u8>, path: Vec<u8>, attrs: u32, by_type: bool }
 pub struct Look { icon: i32, kind: str }
 
 pub struct View {
-    /// The list shows `found` when set and `listing` otherwise.
+    /// The list shows results when set and `listing` otherwise.
     searching: bool = false
+    /// The results are `hits`, from going through folders, and not `found`, from the index.
+    seeking: bool = false
     listing: model.Listing
+    hits: model.Listing
     /// Index items, best match first.
     found: Vec<u32> = []
     columns: Vec<model.Column> = []
@@ -30,18 +33,20 @@ pub struct Entry { name: Vec<u8>, attrs: u32, size: u64, mtime: u64 }
 pub fn Entry.is_folder(e: Entry) -> bool { (e.attrs & model.ATTR_FOLDER) != 0 }
 
 pub fn View.new() -> View {
-    View { listing: model.Listing.of(.Folder, []), overlay: index.Overlay.new(0), looks: Map.new(), cut: Set.new() }
+    View { listing: model.Listing.of(.Folder, []), hits: model.Listing.of(.Results, []), overlay: index.Overlay.new(0), looks: Map.new(), cut: Set.new() }
 }
 
-pub fn View.len(v: View) -> u64 { if v.searching { v.found.len() } else { v.listing.len() } }
+pub fn View.len(v: View) -> u64 { if !v.searching { v.listing.len() } else if v.seeking { v.hits.len() } else { v.found.len() } }
+
+priv fn listed_entry(l: model.Listing, i: u64) -> Entry {
+    Entry { name: l.name(i).to_vec(), attrs: l.rows[i].attrs, size: l.rows[i].size, mtime: l.rows[i].mtime }
+}
 
 /// `data` is the mapped index, or nothing when there is none.
 pub fn View.entry(v: View, data: [u8], i: u64) -> Option<Entry> {
     if i >= v.len() { return .None }
-    if !v.searching {
-        let r = v.listing.rows[i]
-        return .Some(Entry { name: v.listing.name(i).to_vec(), attrs: r.attrs, size: r.size, mtime: r.mtime })
-    }
+    if !v.searching { return .Some(listed_entry(v.listing, i)) }
+    if v.seeking { return .Some(listed_entry(v.hits, i)) }
     match try index.Index.open(data) {
         .Err(_) => .None
         .Ok(ix) => {
@@ -58,6 +63,7 @@ pub fn View.entry(v: View, data: [u8], i: u64) -> Option<Entry> {
 pub fn View.place(v: View, data: [u8], i: u64) -> Vec<u8> {
     if i >= v.len() { return [] }
     if !v.searching { return v.listing.place(i).to_vec() }
+    if v.seeking { return v.hits.place(i).to_vec() }
     match try index.Index.open(data) {
         .Err(_) => []
         .Ok(ix) => index.item_folder_path(ix, v.overlay, v.found[i])
@@ -67,6 +73,7 @@ pub fn View.place(v: View, data: [u8], i: u64) -> Vec<u8> {
 pub fn View.path(v: View, data: [u8], i: u64) -> Vec<u8> {
     if i >= v.len() { return [] }
     if !v.searching { return v.listing.path_of(i) }
+    if v.seeking { return v.hits.path_of(i) }
     match try index.Index.open(data) {
         .Err(_) => []
         .Ok(ix) => index.item_path(ix, v.overlay, v.found[i])
@@ -192,6 +199,7 @@ pub fn answer_cell(mut v: View, data: [u8], mut ask: CellAsk) needs { Sys } {
 /// The row whose name starts with `typed`, looking from `from` on and round to the start.
 pub fn View.find_typed(v: View, data: [u8], from: u64, typed: [u8]) -> Option<u64> {
     if !v.searching { return v.listing.find_start(from, typed) }
+    if v.seeking { return v.hits.find_start(from, typed) }
     match try index.Index.open(data) {
         .Err(_) => .None
         .Ok(ix) => {

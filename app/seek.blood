@@ -1,0 +1,386 @@
+/// The search that goes through folders one by one: for words inside files, and for names where
+/// there is no index. It runs away from the window, on several threads, and sends what it finds as
+/// it goes. A newer search stops it.
+namespace app
+
+pub struct Quest {
+    serial: u64
+    /// Folders to start from.
+    roots: Vec<Vec<u8>>
+    text: str
+    /// Look inside files, and not at names.
+    inside: bool
+    hidden: bool
+    system: bool
+}
+
+/// How far a search has come.
+pub struct Progress {
+    hits: model.Listing
+    /// Files read, or names looked at.
+    looked: u64 = 0
+    /// Files and folders that couldn't be opened.
+    refused: u64 = 0
+}
+
+/// One piece of work: a folder to list, or some files of a folder to read.
+priv enum Chore {
+    Folder(Vec<u8>)
+    Files(model.Listing)
+}
+
+priv struct Part { more: Vec<Chore> = [], got: Progress }
+
+/// The most a file may hold to be read.
+const MOST_BYTES: u64 = 256 * 1024 * 1024
+const PIECE: u64 = 256 * 1024
+/// Files one thread takes at a time, so big folders are shared out.
+const FILES_AT_ONCE: u64 = 32
+const TELL_EVERY: u64 = 100 * MS
+
+/// Runs until its channel is closed. `current` is the serial of the search that is wanted now.
+pub fn seek_work(desk: Desk, quests: std.sync.Channel<Quest>, news: std.sync.Channel<News>, current: std.sync.Atomic<u64>) needs { Sys, winapi.Kernel, std.tasks.Tasks } {
+    loop {
+        match move try quests.recv() {
+            .Ok(q) => seek(desk, news, current, q)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn stopped(current: std.sync.Atomic<u64>, q: Quest) -> bool { current.load(.Relaxed) != q.serial }
+
+priv fn seek(desk: Desk, news: std.sync.Channel<News>, current: std.sync.Atomic<u64>, q: Quest) needs { Sys, winapi.Kernel, std.tasks.Tasks } {
+    let chores: std.sync.Channel<Chore> = std.sync.Channel.new(0)
+    let parts: std.sync.Channel<Part> = std.sync.Channel.new(0)
+    scope {
+        // Two threads fewer than this kind of PC has, so the window stays quick.
+        let h1 = fork { hand(q, current, chores, parts) }
+        let h2 = fork { hand(q, current, chores, parts) }
+        let h3 = fork { hand(q, current, chores, parts) }
+        let h4 = fork { hand(q, current, chores, parts) }
+        let h5 = fork { hand(q, current, chores, parts) }
+        let h6 = fork { hand(q, current, chores, parts) }
+        let waiting: u64 = 0
+        for r in q.roots {
+            let _ = chores.try_send(.Folder(r.clone()))
+            waiting += 1
+        }
+        let got = Progress { hits: model.Listing.of(.Results, []) }
+        let told = std.perf.now_ns()
+        while waiting > 0 && !stopped(current, q) {
+            if move parts.recv_timeout(TELL_EVERY) is .Ok(p) {
+                waiting -= 1
+                got.hits.append(p.got.hits)
+                got.looked += p.got.looked
+                got.refused += p.got.refused
+                for c in p.more {
+                    let _ = chores.try_send(c.clone())
+                    waiting += 1
+                }
+            }
+            let now = std.perf.now_ns()
+            if waiting > 0 && now - told >= TELL_EVERY {
+                told = now
+                tell(desk, news, .Found { serial: q.serial, got: got.clone(), done: false })
+                got = Progress { hits: model.Listing.of(.Results, []) }
+            }
+        }
+        if !stopped(current, q) { tell(desk, news, .Found { serial: q.serial, got: got.clone(), done: true }) }
+        std.sync.Channel.close(chores)
+        h1.join_ok()
+        h2.join_ok()
+        h3.join_ok()
+        h4.join_ok()
+        h5.join_ok()
+        h6.join_ok()
+    }
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move parts)
+}
+
+/// What one thread needs to look through files.
+priv struct Finder {
+    names: index.Query
+    phrase: index.Phrase
+    skip: Set<Vec<u8>>
+    buffer: Vec<u8>
+}
+
+/// One of the threads that do the work.
+priv fn hand(q: Quest, current: std.sync.Atomic<u64>, chores: std.sync.Channel<Chore>, parts: std.sync.Channel<Part>) needs { Sys, winapi.Kernel } {
+    // THREAD_PRIORITY_BELOW_NORMAL
+    let _ = Sys.set_priority(Sys.this_thread(), -1)
+    let f = Finder { names: index.Query.parse(q.text), phrase: index.Phrase.of(q.text), skip: index.never_text(), buffer: Vec.filled(if q.inside { PIECE } else { 0 }, 0) }
+    loop {
+        match move try chores.recv() {
+            .Err(_) => break
+            .Ok(c) => {
+                if stopped(current, q) { break }
+                let p = Part { got: Progress { hits: model.Listing.of(.Results, []) } }
+                match c {
+                    .Folder(path) => look_in_folder(q, mut f, current, path, mut p)
+                    .Files(files) => read_files(q, mut f, current, files, mut p)
+                }
+                let _ = parts.try_send(move p)
+            }
+        }
+    }
+    let _ = Sys.set_priority(Sys.this_thread(), 0)
+}
+
+priv fn look_in_folder(q: Quest, mut f: Finder, current: std.sync.Atomic<u64>, path: Vec<u8>, mut p: Part) needs { Sys, winapi.Kernel } {
+    let (all, error) = read_folder(path, q.hidden, q.system)
+    if error != 0 {
+        p.got.refused += 1
+        return
+    }
+    let files = model.Listing.of(.Folder, path)
+    let place = Place {}
+    for i in 0..all.len() {
+        let r = all.rows[i]
+        let name = all.name(i)
+        // Links lead to folders that are somewhere else, or round in a circle.
+        if r.is_folder() && (r.attrs & model.ATTR_LINK) == 0 { p.more.push(.Folder(model.join(path, name))) }
+        if !q.inside {
+            p.got.looked += 1
+            if f.names.fits(name) { place.hit(mut p, path, name, r) }
+        } else if !r.is_folder() && worth_reading(f, name, r) {
+            files.add(name, r.attrs, r.size, r.mtime)
+            if files.len() == FILES_AT_ONCE {
+                p.more.push(.Files(files.clone()))
+                files = model.Listing.of(.Folder, path)
+            }
+        }
+    }
+    if files.len() > 0 { read_files(q, mut f, current, files, mut p) }
+}
+
+/// Where the folder's path is in the text of the hits, once there is one.
+priv struct Place { at: Option<u32> = .None }
+
+priv fn Place.hit(mut w: Place, mut p: Part, path: [u8], name: [u8], r: model.Row) {
+    let at: u32 = 0
+    if w.at is .Some(known) { at = known } else {
+        at = p.got.hits.keep(path)
+        w.at = .Some(at)
+    }
+    p.got.hits.add_from(at, path.len().to_u32(), name, r.attrs, r.size, r.mtime)
+}
+
+/// Leaves out empty files, very large ones, kinds that are never text, and files that are only
+/// online, which reading would download.
+priv fn worth_reading(f: Finder, name: [u8], r: model.Row) -> bool {
+    // FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+    r.size > 0 && r.size <= MOST_BYTES && (r.attrs & 0x44_1000) == 0 && !f.skip.contains(model.extension(name))
+}
+
+priv fn read_files(q: Quest, mut f: Finder, current: std.sync.Atomic<u64>, files: model.Listing, mut p: Part) needs { Sys, winapi.Kernel } {
+    let place = Place {}
+    for i in 0..files.len() {
+        if stopped(current, q) { return }
+        p.got.looked += 1
+        match holds(mut f, q, current, files.path_of(i)) {
+            .Some(yes) => if yes { place.hit(mut p, files.path, files.name(i), files.rows[i]) }
+            .None => p.got.refused += 1
+        }
+    }
+}
+
+/// Whether the phrase is in a file. Nothing when the file can't be read.
+priv fn holds(mut f: Finder, q: Quest, current: std.sync.Atomic<u64>, path: Vec<u8>) -> Option<bool> needs { Sys, winapi.Kernel } {
+    // FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL
+    let h = winapi.Kernel.create_file(wide_path(path), winapi.GENERIC_READ, winapi.SHARE_ALL, 0, winapi.OPEN_EXISTING, 0x0810_0000, 0)
+    if h == winapi.INVALID_HANDLE { return .None }
+    defer { let _ = winapi.Kernel.close(h) }
+    let carry = f.phrase.carry()
+    let kept: u64 = 0
+    let how: Option<index.Coding> = .None
+    loop {
+        let got: u32 = 0
+        let room = (f.buffer.len() - kept).to_u32()
+        if winapi.Kernel.read_file(h, mut f.buffer.slice_mut(kept, f.buffer.len()), room, mut got, 0) == 0 { return .None }
+        if got == 0 { return .Some(false) }
+        let end = kept + got.to_u64()
+        let coding = how ?? index.coding_of(f.buffer.view_of()[0..end])
+        how = .Some(coding)
+        if coding == .NotText { return .Some(false) }
+        if f.phrase.is_in(f.buffer.view_of()[0..end], coding) { return .Some(true) }
+        if stopped(current, q) { return .Some(false) }
+        // The next piece starts with the end of this one.
+        kept = if end < carry { end } else { carry }
+        for i in 0..kept { f.buffer[i] = f.buffer[end - kept + i] }
+    }
+}
+
+// ---- the window's side ----
+
+/// The search through folders that is running or was last run.
+pub struct Seeking {
+    /// Goes up with every search, and when one is stopped.
+    serial: u64 = 0
+    /// A search that starts at `start_at`, unless more is typed.
+    waiting: Option<Quest> = .None
+    start_at: u64 = 0
+    running: bool = false
+    inside: bool = false
+    begun: u64 = 0
+    took_ms: u64 = 0
+    looked: u64 = 0
+    refused: u64 = 0
+    /// Results whose files were deleted here.
+    gone: model.Listing
+}
+
+pub fn Seeking.idle(serial: u64) -> Seeking { Seeking { serial, gone: model.Listing.of(.Results, []) } }
+
+/// Shows empty results and gets a search through folders ready. It starts once typing pauses.
+pub fn App.plan_seek(mut a: App, text: str, path: Vec<u8>, inside: bool) needs { Ui, Sys, winapi.Kernel } {
+    let roots: Vec<Vec<u8>> = []
+    if path.len() > 0 { roots.push(path.clone()) } else {
+        // DRIVE_FIXED
+        for letter in winapi.drive_letters({ kind => kind == 3 }) { roots.push(model.bytes_of(winapi.drive_root(letter))) }
+    }
+    let now = std.perf.now_ns()
+    let serial = a.seek.serial + 1
+    let quest = Quest { serial, roots: move roots, text: text.clone(), inside, hidden: a.hidden, system: a.system }
+    a.seek = Seeking.idle(serial)
+    a.seek.waiting = .Some(move quest)
+    a.seek.start_at = now + (if inside { 300 * MS } else { 150 * MS })
+    a.seek.running = true
+    a.seek.inside = inside
+    a.seek.begun = now
+    a.names.asked = .None
+    a.names.disturbed = false
+    std.hot.with_box_mut<View, ()>(a.f.view) { mut v =>
+        v.searching = true
+        v.seeking = true
+        v.found = []
+        v.hits = model.Listing.of(.Results, path)
+    }
+    a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+    a.recount(.Found)
+    a.show_order(.None)
+    a.show_status()
+}
+
+/// Ends a search through folders. Its results stay in the list until something else is shown.
+pub fn App.stop_seek(mut a: App) {
+    if !a.seek.running { return }
+    a.seek.serial += 1
+    a.seek.running = false
+    a.seek.waiting = .None
+}
+
+/// The search to start now, if its time has come.
+pub fn App.due_seek(mut a: App) -> Option<Quest> {
+    if a.seek.waiting is .None || std.perf.now_ns() < a.seek.start_at { return .None }
+    let q = a.seek.waiting.clone()
+    a.seek.waiting = .None
+    a.seek.begun = std.perf.now_ns()
+    q
+}
+
+pub fn Seeking.sleep_ms(s: Seeking) -> u64 {
+    let now = std.perf.now_ns()
+    if s.waiting is .None { return 60_000 }
+    if s.start_at <= now { 0 } else { (s.start_at - now) / MS + 1 }
+}
+
+pub fn App.seeking(a: App) -> bool { std.hot.with_box<View, bool>(a.f.view) { v => v.searching && v.seeking } }
+
+/// More results came in.
+pub fn App.sought(mut a: App, serial: u64, got: Progress, done: bool) needs { Ui, Sys } {
+    if serial != a.seek.serial || !a.seeking() { return }
+    a.seek.looked += got.looked
+    a.seek.refused += got.refused
+    a.seek.took_ms = (std.perf.now_ns() - a.seek.begun) / MS
+    if got.hits.len() > 0 {
+        std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.hits.append(got.hits) }
+        // LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL
+        let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, a.row_count(), 3)
+    }
+    if done {
+        a.seek.running = false
+        if a.names.order is .Some(_) { a.sort_hits() }
+    }
+    a.show_status()
+}
+
+/// Puts the results in the order of the clicked column, and keeps what is selected.
+pub fn App.sort_hits(mut a: App) needs { Ui, Sys } {
+    let .Some(o) = a.names.order else { return }
+    let order = model.Order { column: column_of(o.by), down: o.down }
+    let selected: Set<Vec<u8>> = Set.new()
+    for r in a.selected_rows(5000) { let _ = selected.insert(a.row_path(r)) }
+    a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+    let rows = std.hot.with_box_mut<View, Vec<u64>>(a.f.view) { mut v =>
+        v.hits.sort(order)
+        let out: Vec<u64> = []
+        if selected.len() > 0 { for i in 0..v.hits.len() { if selected.contains(v.hits.path_of(i)) { out.push(i) } } }
+        out
+    }
+    a.recount(.Found)
+    a.show_order(.Some(order))
+    for r in rows { a.set_row_state(r.to_i64(), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED) }
+}
+
+/// Keeps the results right after an operation: files that moved or got another name follow, and
+/// files that are gone go, until an undo brings them back.
+pub fn App.mend_hits(mut a: App, op: Op, outcome: Outcome) needs { Ui, Sys } {
+    if !a.seeking() { return }
+    let moved: Map<Vec<u8>, Vec<u8>> = Map.new()
+    if outcome.undo is .Some(.MoveEach(pairs)) { for p in pairs { let _ = moved.insert(p.to.clone(), p.from.clone()) } }
+    if op is .MoveEach(pairs) { for p in pairs { let _ = moved.insert(p.from.clone(), p.to.clone()) } }
+    if moved.len() > 0 {
+        std.hot.with_box_mut<View, ()>(a.f.view) { mut v =>
+            for i in 0..v.hits.len() {
+                if moved.lookup(v.hits.path_of(i)) is .Some(now) {
+                    let path: Vec<u8> = []
+                    path.push_bytes(now.view_of())
+                    v.hits.put_at(i, model.parent(path) ?? [], model.leaf(path))
+                }
+            }
+        }
+        let _ = Ui.invalidate(a.f.list, 0, 0)
+    }
+    let rows = a.take_view()
+    let gone = a.seek.gone.clone()
+    let left = model.Listing.of(.Results, [])
+    let now = model.Listing.of(.Results, [])
+    let changed = false
+    for i in 0..rows.hits.len() {
+        if is_there(rows.hits.path_of(i)) { now.copy_row(rows.hits, i) } else {
+            left.copy_row(rows.hits, i)
+            changed = true
+        }
+    }
+    for i in 0..gone.len() {
+        if is_there(gone.path_of(i)) {
+            now.copy_row(gone, i)
+            changed = true
+        } else { left.copy_row(gone, i) }
+    }
+    if changed { rows.hits = move now }
+    a.put_view(move rows)
+    a.seek.gone = move left
+    if !changed { return }
+    a.set_row_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED)
+    a.recount(.Found)
+    a.show_status()
+}
+
+priv fn is_there(path: Vec<u8>) -> bool needs { Sys } { Sys.attributes(wide_path(path)) != 0xFFFF_FFFF }
+
+/// The line at the bottom while and after going through folders.
+pub fn App.show_sought(a: App, count: u64) needs { Ui, Sys } {
+    let what = "${count_text(count)} ${if count == 1 { "result" } else { "results" }}"
+    let files = "${count_text(a.seek.looked)} ${if a.seek.looked == 1 { "file" } else { "files" }}"
+    let text = if a.seek.running {
+        if a.seek.inside { "  Searching inside files...     $what so far     $files read" } else { "  Searching folders...     $what so far     $files looked at" }
+    } else {
+        "  $what in $files     ${a.seek.took_ms / 1000}.${a.seek.took_ms % 1000 / 100} seconds"
+    }
+    if a.seek.refused > 0 { text.push("     ${count_text(a.seek.refused)} couldn't be opened") }
+    a.say(text)
+}
