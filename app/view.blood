@@ -16,6 +16,8 @@ pub struct View {
     hits: model.Listing
     /// Index items, best match first.
     found: Vec<u32> = []
+    /// The list `found` was in before. The next search fills it, so no memory has to be fetched.
+    spare: Vec<u32> = []
     columns: Vec<model.Column> = []
     overlay: index.Overlay
     /// Icons and type names seen so far, by extension or by path for files with their own icon.
@@ -25,6 +27,8 @@ pub struct View {
     /// Paths that were cut and not pasted yet, in lower case.
     cut: Set<Vec<u8>>
     link_overlay: u32 = 0
+    /// How often the rows were drawn, for `--bench-ui`.
+    draws: u64 = 0
 }
 
 /// One row, whether it comes from a folder or from the index.
@@ -184,16 +188,32 @@ pub fn answer_cell(mut v: View, data: [u8], mut ask: CellAsk) needs { Sys } {
     }
     if ask.sub != 0 { return }
     if (ask.mask & LVIF_IMAGE) != 0 { ask.image = v.look(data, i, e).icon }
-    if (ask.mask & LVIF_STATE) != 0 {
-        let state: u32 = 0
-        if (e.attrs & model.ATTR_HIDDEN) != 0 { state = state | LVIS_CUT }
-        if v.cut.len() > 0 && v.cut.contains(index.fold_ascii(v.path(data, i))) { state = state | LVIS_CUT }
-        if !e.is_folder() {
-            let ending = model.extension(e.name)
-            if ending == b"lnk" || ending == b"url" { state = state | v.link_overlay }
-        }
-        ask.state = (ask.state & ~(LVIS_CUT | LVIS_OVERLAY)) | state
+    if (ask.mask & LVIF_STATE) != 0 { ask.state = (ask.state & ~(LVIS_CUT | LVIS_OVERLAY)) | v.icon_state(data, i, e) }
+}
+
+/// Whether the icon is faded, and the small picture on top of it.
+priv fn View.icon_state(v: View, data: [u8], i: u64, e: Entry) -> u32 {
+    let state: u32 = 0
+    if (e.attrs & model.ATTR_HIDDEN) != 0 { state = state | LVIS_CUT }
+    if v.cut.len() > 0 && v.cut.contains(index.fold_ascii(v.path(data, i))) { state = state | LVIS_CUT }
+    if !e.is_folder() {
+        let ending = model.extension(e.name)
+        if ending == b"lnk" || ending == b"url" { state = state | v.link_overlay }
     }
+    state
+}
+
+/// Everything needed to draw one row.
+pub struct RowLook { cells: Vec<Vec<u8>> = [], right: Vec<bool> = [], icon: i32, state: u32 }
+
+pub fn View.row_look(mut v: View, data: [u8], i: u64) -> Option<RowLook> needs { Sys } {
+    let .Some(e) = v.entry(data, i) else { return .None }
+    let out = RowLook { icon: v.look(data, i, e).icon, state: v.icon_state(data, i, e) }
+    for c in v.columns.clone() {
+        out.cells.push(v.cell(data, i, c, e))
+        out.right.push(c is .Size | .Total | .Free)
+    }
+    .Some(move out)
 }
 
 /// The row whose name starts with `typed`, looking from `from` on and round to the start.

@@ -1,5 +1,5 @@
-/// `bench` builds an index of 30 lakh made-up names and times it. `bench FILE.fxi` times searches on
-/// a real index instead.
+/// `bench` builds an index of 30 lakh made-up names and times it. `bench FOLDER` times searches on
+/// the installed index in FOLDER instead, with the changes in its log.
 namespace bench
 
 const FILES: u64 = 3_000_000
@@ -42,20 +42,19 @@ priv fn made_up_drive() -> index.VolumeScan {
     index.VolumeScan { letter: 'C', serial: 1, journal: 1, next_usn: 1, parts: move parts }
 }
 
-priv fn time_queries(ix: index.Index, queries: Vec<str>) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
-    let o = index.Overlay.new(ix.count)
-    std.sys.Stdio.write_out("${ix.count} names, ${ix.names.len() / 1024 / 1024} MB of text, ${std.tasks.Tasks.width()} threads\n")?
+priv fn time_queries(ix: index.Index, o: index.Overlay, queries: Vec<str>) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${ix.count} names, ${o.extras.len()} changed, ${ix.names.len() / 1024 / 1024} MB of text, ${std.tasks.Tasks.width()} threads\n")?
+    let hits: Vec<u32> = []
     for text in queries {
         let q = index.Query.parse(text)
         let times: Vec<u64> = []
-        let hits: u64 = 0
         for _ in 0..RUNS {
             let t = std.perf.now_ns()
-            hits = index.search(ix, o, q, .None).len()
+            index.search_into(ix, o, q, .None, mut hits)
             times.push(std.perf.now_ns() - t)
         }
         times.sort_u64()
-        std.sys.Stdio.write_out("  $text: $hits hits, middle ${times[RUNS / 2] / 1000} us, slowest ${times[RUNS - 1] / 1000} us\n")?
+        std.sys.Stdio.write_out("  $text: ${hits.len()} hits, middle ${times[RUNS / 2] / 1000} us, slowest ${times[RUNS - 1] / 1000} us\n")?
     }
 }
 
@@ -64,8 +63,24 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         let args = std.os.args()
         let queries: Vec<str> = ["e", "in", "inv", "photo_12", "report_99999cache", ".dll", "*.pdf", "config 77 json", "nothing-like-this"]
         if args.len() > 0 {
-            let data = std.sys.Fs.read(args[0])?
-            time_queries(index.Index.open(data)?, queries)?
+            let generation = index.read_current(std.sys.Fs.read(index.current_file(args[0]))?) ?? 0
+            let data = std.sys.Fs.read(index.snapshot_file(args[0], generation))?
+            let log = std.sys.Fs.read(index.log_file(args[0], generation))?
+            let ix = index.Index.open(data)?
+            let o = index.Overlay.new(ix.count)
+            let at = index.LOG_HEADER
+            while index.decode_batch(log, at) is .Some(f) {
+                o.take(ix, f.batch)
+                at = f.next
+            }
+            let t = std.perf.now_ns()
+            o.settle(ix)
+            std.sys.Stdio.write_out("changes put in order in ${(std.perf.now_ns() - t) / 1000} us\n")?
+            time_queries(ix, o, queries)?
+            t = std.perf.now_ns()
+            o.letters = index.letters_of(ix)
+            std.sys.Stdio.write_out("letters of every name found in ${(std.perf.now_ns() - t) / 1000} us\n")?
+            time_queries(ix, o, queries)?
             return
         }
         let drive = made_up_drive()
@@ -75,6 +90,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
         let data: Vec<u8> = []
         for c in chunks { data.push_bytes(c) }
         std.sys.Stdio.write_out("built in ${took / 1_000_000} ms, ${data.len() / 1024 / 1024} MB\n")?
-        time_queries(index.Index.open(data)?, queries)?
+        let ix = index.Index.open(data)?
+        let o = index.Overlay.new(ix.count)
+        time_queries(ix, o, queries)?
+        o.letters = index.letters_of(ix)
+        time_queries(ix, o, queries)?
     }
 }

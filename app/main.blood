@@ -1,5 +1,5 @@
 /// `fx [FOLDER]` opens the explorer window at a folder. `--index FOLDER` uses another index than the
-/// installed one.
+/// installed one. `--bench-ui FILE` times the window and writes the result to FILE.
 namespace app
 
 const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
@@ -7,17 +7,20 @@ const INDEX_FOLDER: str = r"C:\Program Files\Fast Explorer\data"
 /// The start of the window's life, in order: controls, tree, first folder, then messages.
 pub fn main() needs { std.sys.Env, std.sys.Fs } {
     let options = read_options(std.os.args())
-    provide { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.PoolTasks } {
+    provide { std.Unsafe, Ui, Sys, Com, Paint, winapi.Kernel, std.tasks.PoolTasks } {
         let _ = Sys.ole_start(0)
-        modern_controls()
+        let controls = modern_controls()
         let f = Frame {
             view: std.hot.box_new<View>(View.new()), inbox: std.hot.box_new<Inbox>(Inbox {})
             map: share_map(std.ReadMap.empty())
         }
         let state = make_window(mut f)
         let a = App { f, state, names: Names.in_folder(options.index), seek: Seeking.idle(0) }
+        if !options.timing.is_empty() { a.timing = .Some(Timing { file: options.timing.clone() }) }
         read_settings(mut a)
-        use_icons(a)
+        use_icons(mut a)
+        a.f.ready_paint(controls)
+        a.share_frame()
         let _ = Ui.place(f.top, 0, 0, 0, f.px(1100), f.px(680), 0x16)
         a.fill_tree()
         a.open_tab(options.folder, true)
@@ -25,7 +28,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-priv struct Options { folder: Vec<u8> = [], index: str = INDEX_FOLDER }
+priv struct Options { folder: Vec<u8> = [], index: str = INDEX_FOLDER, timing: str = "" }
 
 priv fn read_options(args: Vec<str>) -> Options {
     let o = Options {}
@@ -34,6 +37,9 @@ priv fn read_options(args: Vec<str>) -> Options {
         if args[i] == "--index" && i + 1 < args.len() {
             i += 1
             o.index = args[i].clone()
+        } else if args[i] == "--bench-ui" && i + 1 < args.len() {
+            i += 1
+            o.timing = args[i].clone()
         } else {
             o.folder = model.clean(model.bytes_of(args[i]))
         }
@@ -68,9 +74,11 @@ priv fn explorer_setting(name: str) -> u32 needs { Sys } {
 }
 
 /// Gives the list and the tree the system's own icons.
-priv fn use_icons(a: App) needs { Ui, Sys } {
+priv fn use_icons(mut a: App) needs { Ui, Sys } {
     let info: Vec<u8> = Vec.filled(696, 0)
     let icons = Sys.file_look(winapi.wide("folder"), model.ATTR_FOLDER, mut info, 696, 0x4411)
+    a.f.icons = icons
+    a.f.icon_size = Ui.metric(49)
     let _ = Ui.send(a.f.list, LVM_SETIMAGELIST, 1, icons.to_i64())
     let _ = Ui.send(a.f.tree, TVM_SETIMAGELIST, 0, icons.to_i64())
     let (folder, folder_kind) = read_look(b"folder", model.ATTR_FOLDER, true)
@@ -107,6 +115,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
         let w7 = fork { seek_work(desk, quests, news, current) }
         // SW_SHOWNORMAL
         let _ = Ui.show(a.f.top, 1)
+        if a.timing is .Some(t) { a.timing = .Some(Timing { file: t.file.clone(), shown: age_ms() }) }
         let open = true
         while open {
             open = pump(mut a)
@@ -119,6 +128,7 @@ priv fn run(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tas
             a.catch_up()
             a.follow_names()
             a.settle()
+            if a.time_start() { a.bench_ui() }
             current.store(a.seek.serial, .Relaxed)
             if a.due_seek() is .Some(q) { let _ = quests.try_send(q.clone()) }
             let errands = a.errands.clone()

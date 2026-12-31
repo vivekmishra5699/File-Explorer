@@ -1,0 +1,182 @@
+/// Draws the rows of the list. The list control can do it too, but takes ten times as long, which
+/// would be most of the time between a key press and its results.
+namespace app
+
+/// `NMLVCUSTOMDRAW`, up to what is needed here.
+@repr(C) @derive(Copy)
+pub struct DrawNotice {
+    from: u64
+    id: u64
+    code: u32
+    pad: u32
+    stage: u32
+    pad2: u32
+    dc: u64
+    area: Rect
+    item: u64
+    state: u32
+    pad3: u32
+}
+
+/// `SIZE`.
+@repr(C) @derive(Copy)
+pub struct Extent { x: i32 = 0, y: i32 = 0 }
+
+@target(os: "windows")
+pub extern service Paint {
+    fn open_theme(h: u64, @ptr name: [u16]) -> u64 = "OpenThemeData"
+    fn theme_part(theme: u64, dc: u64, part: i32, state: i32, r: Rect, clip: u64) -> i32 = "DrawThemeBackground"
+    fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn back_mode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn back_color(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn system_color(which: i32) -> u32 = "GetSysColor"
+    fn measure(dc: u64, @ptr text: [u16], n: i32, room: i32, mut fits: i32, each: u64, mut size: Extent) -> i32 = "GetTextExtentExPointW"
+    fn text_out(dc: u64, x: i32, y: i32, how: u32, r: Rect, @ptr text: [u16], n: u32, gaps: u64) -> i32 = "ExtTextOutW"
+    fn clip_box(dc: u64, mut r: Rect) -> i32 = "GetClipBox"
+    fn focus_box(dc: u64, r: Rect) -> i32 = "DrawFocusRect"
+    fn find(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    /// `ImageList_DrawEx` of the modern controls, which aren't the ones a program links to.
+    @indirect fn icon(fp: u64, icons: u64, i: i32, dc: u64, x: i32, y: i32, w: i32, h: i32, back: u32, front: u32, how: u32) -> i32
+}
+
+/// Finds what drawing needs once the controls are there.
+pub fn Frame.ready_paint(mut f: Frame, controls: u64) needs { Paint } {
+    f.theme = Paint.open_theme(f.list, winapi.wide("ListView"))
+    f.draw_icon = Paint.find(controls, b"ImageList_DrawEx\0")
+}
+
+const CDDS_PREPAINT: u32 = 1
+const CDRF_DODEFAULT: i64 = 0
+/// The thin line Windows has between columns.
+const COLUMN_LINE: u32 = 0xFE_F4EB
+const CDRF_SKIPDEFAULT: i64 = 4
+
+/// Answers the list's `NM_CUSTOMDRAW` by drawing every row at once, so that the list doesn't go
+/// through them one by one.
+pub fn draw_list(f: Frame, n: DrawNotice) -> i64 needs { Ui, Sys, Paint } {
+    // Without a theme, as in high contrast, Windows draws.
+    if n.stage != CDDS_PREPAINT || f.theme == 0 || f.draw_icon == 0 { return CDRF_DODEFAULT }
+    let count = Ui.send(f.list, LVM_GETITEMCOUNT, 0, 0).to_u64()
+    if count == 0 { return CDRF_DODEFAULT }
+    let top = Ui.send(f.list, LVM_GETTOPINDEX, 0, 0).to_u64()
+    let first = Rect {}
+    let _ = Ui.send_rect(f.list, LVM_GETITEMRECT, top, mut first)
+    let high = first.bottom - first.top
+    if high <= 0 { return CDRF_DODEFAULT }
+    // Only what Windows asks to be drawn again.
+    let part = Rect {}
+    let _ = Paint.clip_box(n.dc, mut part)
+    let from = if part.top > first.top { ((part.top - first.top) / high).to_u64() } else { 0 }
+    let to = if part.bottom > first.top { ((part.bottom - first.top + high - 1) / high).to_u64() } else { 0 }
+    if to > count - top { to = count - top }
+    let .Some(rows) = look_up(f, top + from, top + to) else { return CDRF_DODEFAULT }
+
+    let spots = Spots { icon: cell_rect(f, top, 0, 1), cells: [] }
+    if rows.len() > 0 { for c in 0..rows[0].cells.len() { spots.cells.push(cell_rect(f, top, c, if c == 0 { 2 } else { 0 })) } }
+    let focus = Ui.focus()
+    let active = focus == f.list || focus != 0 && Ui.parent(focus) == f.list
+    let hot = Ui.send(f.list, LVM_GETHOTITEM, 0, 0)
+    // UISF_HIDEFOCUS
+    let boxed = active && (Ui.send(f.list, WM_QUERYUISTATE, 0, 0) & 1) == 0
+    // The old rows are still there when Windows asked for a redraw without clearing first. COLOR_WINDOW
+    let paper = Paint.system_color(5)
+    let end = first.top + to.to_i32() * high
+    fill(n.dc, Rect { left: part.left, top: first.top + from.to_i32() * high, right: part.right, bottom: end }, paper)
+    if paper == 0xFF_FFFF { for c in spots.cells { fill(n.dc, Rect { left: c.right - 1, top: part.top, right: c.right, bottom: end }, COLUMN_LINE) } }
+    let _ = Paint.back_mode(n.dc, 1)
+    // COLOR_WINDOWTEXT
+    let _ = Paint.text_color(n.dc, Paint.system_color(8))
+    for i in 0..rows.len() {
+        let item = top + from + i
+        let down = (from + i).to_i32() * high
+        let whole = Rect { left: first.left, top: first.top + down, right: first.right, bottom: first.bottom + down }
+        draw_row(f, n.dc, rows[i], spots, down, whole, item, Mood { active, boxed, hot: hot == item.to_i64() })
+    }
+    CDRF_SKIPDEFAULT
+}
+
+priv fn fill(dc: u64, r: Rect, color: u32) needs { Paint } {
+    let _ = Paint.back_color(dc, color)
+    // ETO_OPAQUE
+    let _ = Paint.text_out(dc, 0, 0, 2, r, [0], 0, 0)
+}
+
+/// Where the parts of the first visible row are.
+priv struct Spots { icon: Rect, cells: Vec<Rect> }
+
+/// The list has the keyboard, shows where it is, and has the mouse over this row.
+@derive(Copy)
+priv struct Mood { active: bool, boxed: bool, hot: bool }
+
+/// The texts and icons of some rows, or nothing when the main loop has the view.
+priv fn look_up(f: Frame, from: u64, to: u64) -> Option<Vec<RowLook>> needs { Sys } {
+    let .Some(v) = move std.hot.try_box_take<View>(f.view) else { return .None }
+    let out: Option<Vec<RowLook>> = .None
+    match move std.hot.try_box_take<std.ReadMap>(f.map) {
+        .None => {}
+        .Some(m) => {
+            let rows: Vec<RowLook> = []
+            v.draws += 1
+            for i in from..to { if v.row_look(m.view_of(), i) is .Some(r) { rows.push(r.clone()) } else { break } }
+            out = .Some(move rows)
+            std.hot.box_put<std.ReadMap>(f.map, move m)
+        }
+    }
+    std.hot.box_put<View>(f.view, move v)
+    out
+}
+
+/// The place of one cell. Column 0 has separate places for its icon (1) and its text (2).
+priv fn cell_rect(f: Frame, item: u64, column: u64, part: i32) -> Rect needs { Ui } {
+    let r = Rect { left: part, top: column.to_i32() }
+    let _ = Ui.send_rect(f.list, LVM_GETSUBITEMRECT, item, mut r)
+    r
+}
+
+/// Draws one row, `down` below the first visible one.
+priv fn draw_row(f: Frame, dc: u64, row: RowLook, spots: Spots, down: i32, whole: Rect, item: u64, mood: Mood) needs { Ui, Paint } {
+    let state = Ui.send(f.list, LVM_GETITEMSTATE, item, (LVIS_SELECTED | LVIS_FOCUSED).to_i64()).to_u32()
+    let selected = (state & LVIS_SELECTED) != 0
+    // LISS_HOTSELECTED, LISS_SELECTED, LISS_SELECTEDNOTFOCUS, LISS_HOT
+    let look: i32 = if selected && mood.hot { 6 } else if selected { if mood.active { 3 } else { 5 } } else if mood.hot { 2 } else { 0 }
+    if look != 0 { let _ = Paint.theme_part(f.theme, dc, 1, look, whole, 0) }
+
+    let y = spots.icon.top + down + (spots.icon.bottom - spots.icon.top - f.icon_size) / 2
+    // ILD_TRANSPARENT, or ILD_BLEND50 over white for cut and hidden files; CLR_NONE
+    let faded = (row.state & LVIS_CUT) != 0
+    let _ = Paint.icon(f.draw_icon, f.icons, row.icon, dc, spots.icon.left, y, 0, 0, 0xFFFF_FFFF, if faded { 0xFF_FFFF } else { 0xFFFF_FFFF }, (row.state & LVIS_OVERLAY) | (if faded { 5 } else { 1 }))
+
+    for c in 0..row.cells.len() {
+        if row.cells[c].len() == 0 { continue }
+        let gap = if c == 0 { f.px(2) } else { f.px(6) }
+        let r = spots.cells[c]
+        draw_text(dc, row.cells[c], Rect { left: r.left + gap, top: r.top + down, right: r.right - gap, bottom: r.bottom + down }, row.right[c])
+    }
+    // The dotted box, when the keyboard is in use.
+    if (state & LVIS_FOCUSED) != 0 && mood.boxed { let _ = Paint.focus_box(dc, whole) }
+}
+
+/// One line of text, cut off with dots when it doesn't fit.
+priv fn draw_text(dc: u64, text: Vec<u8>, r: Rect, right: bool) needs { Paint } {
+    let room = r.right - r.left
+    if room <= 0 { return }
+    let units = wide_name(text)
+    let _ = units.try_pop()
+    // Nothing on screen is wider than this.
+    if units.len() > 1000 { units.truncate(1000) }
+    let size = Extent {}
+    let fits: i32 = 0
+    let _ = Paint.measure(dc, units, units.len().to_i32(), room, mut fits, 0, mut size)
+    if fits.to_u64() < units.len() {
+        let dots: Vec<u16> = [0x2026]
+        let whole = Extent {}
+        let one: i32 = 0
+        let _ = Paint.measure(dc, dots, 1, room, mut one, 0, mut whole)
+        let _ = Paint.measure(dc, units, units.len().to_i32(), if room > whole.x { room - whole.x } else { 0 }, mut fits, 0, mut size)
+        units.truncate(fits.to_u64())
+        units.push(0x2026)
+        size.x = room
+    }
+    // ETO_CLIPPED
+    let _ = Paint.text_out(dc, if right { r.right - size.x } else { r.left }, r.top + (r.bottom - r.top - size.y) / 2, 4, r, units, units.len().to_u32(), 0)
+}

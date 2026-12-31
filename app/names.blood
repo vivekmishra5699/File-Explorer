@@ -12,7 +12,9 @@ pub struct Names {
     /// When to look at the log, and for a newer index, again.
     next_look: u64 = 0
     next_check: u64 = 0
-    /// Goes up when folders come, go or move, which makes a worked-out scope wrong.
+    /// When to get the scope of the open folder ready again.
+    next_scope: u64 = 0
+    /// Goes up when folders move, which makes a worked-out scope wrong.
     folders_version: u64 = 0
     scope: Option<Inside> = .None
     asked: Option<Asked> = .None
@@ -24,7 +26,7 @@ pub struct Names {
 }
 
 /// A folder searches are kept inside of.
-pub struct Inside { path: Vec<u8>, version: u64, scope: index.Scope }
+pub struct Inside { version: u64, folder: index.Up, scope: Option<index.Scope> }
 
 /// The last search, to narrow its results when a letter is added.
 pub struct Asked { query: index.Query, inside: Vec<u8>, version: u64 }
@@ -38,6 +40,9 @@ pub const SCOPE_INSIDE_FILES: i64 = 2
 
 const LOOK_EVERY: u64 = 200 * MS
 const CHECK_EVERY: u64 = 3000 * MS
+const SCOPE_EVERY: u64 = 1000 * MS
+/// Looking through this many results takes about as long as searching everything again.
+const NARROW_LIMIT: u64 = 60_000
 /// Most of a log to take in at once, so the window never waits long for it.
 const LOG_STEP: u64 = 2 * 1024 * 1024
 
@@ -83,12 +88,20 @@ pub fn App.open_names(mut a: App) -> bool needs { Sys, winapi.Kernel, std.sys.Fs
     a.names.folders_version += 1
     a.names.asked = .None
     a.names.scope = .None
-    a.errands.push(Errand { lane: .Trees, job: .Warm { path } })
+    a.errands.push(Errand { lane: .Trees, job: .Warm { path, generation } })
     true
 }
 
+/// Takes the letters of the names in the open index, which make searches faster.
+pub fn App.learn_letters(a: App, generation: u64, move letters: Vec<u64>) {
+    if generation != a.names.generation { return }
+    let v = a.take_view()
+    v.overlay.letters = move letters
+    a.put_view(move v)
+}
+
 /// Takes in what the indexer added to its log. Returns whether there is more to take in.
-priv fn App.read_log(mut a: App) -> bool needs { Sys, winapi.Kernel } {
+priv fn App.read_log(mut a: App) -> bool needs { Sys, winapi.Kernel, std.tasks.Tasks } {
     let size: u64 = 0
     if a.names.log == 0 || winapi.Kernel.file_size(a.names.log, mut size) == 0 || size <= a.names.log_at { return false }
     let left = size - a.names.log_at
@@ -106,9 +119,10 @@ priv fn App.read_log(mut a: App) -> bool needs { Sys, winapi.Kernel } {
                 if v.searching && !a.names.disturbed {
                     if a.names.asked is .Some(asked) { a.names.disturbed = asked.query.touched_by(ix, v.overlay, framed.batch) }
                 }
-                v.overlay.apply(ix, framed.batch)
+                v.overlay.take(ix, framed.batch)
                 at = framed.next
             }
+            v.overlay.settle(ix)
         }
     }
     std.hot.box_put<std.ReadMap>(a.f.map, move m)
@@ -132,6 +146,10 @@ pub fn App.follow_names(mut a: App) needs { Ui, Sys, winapi.Kernel, std.sys.Fs, 
     if a.names.ready() && now >= a.names.next_look {
         let more = a.read_log()
         a.names.next_look = if more { 0 } else { now + LOOK_EVERY }
+    }
+    if a.names.ready() && now >= a.names.next_scope && a.tabs.len() > 0 {
+        a.prepare_scope()
+        a.names.next_scope = now + SCOPE_EVERY
     }
     // Not while a name is being edited.
     let editing = Ui.send(a.f.list, LVM_GETEDITCONTROL, 0, 0) != 0
@@ -165,6 +183,41 @@ priv fn App.is_indexed(a: App, path: Vec<u8>) -> bool {
     known
 }
 
+/// Has the scope for a folder ready: grows the one there is, or works it out, which takes longer.
+priv fn App.fit_scope(mut a: App, ix: index.Index, o: index.Overlay, path: Vec<u8>) {
+    let folder = index.find_path(ix, o, path)
+    if move std.mem.take(mut a.names.scope) is .Some(old) {
+        if old.version == a.names.folders_version && old.folder == folder {
+            if move std.mem.take(mut old.scope) is .Some(s) {
+                s.grow(ix, o)
+                a.names.scope = .Some(Inside { version: old.version, folder, scope: .Some(move s) })
+                return
+            }
+        }
+    }
+    a.names.scope = .Some(Inside { version: a.names.folders_version, folder, scope: .Some(index.Scope.of(ix, o, folder)) })
+}
+
+/// Gets the scope ready before it is needed, so that the first letter of a search in "This folder"
+/// is as fast as the others.
+priv fn App.prepare_scope(mut a: App) needs { Ui, Sys } {
+    let path = a.tabs[a.now].path.clone()
+    if path.len() == 0 || Ui.send(a.f.scope, CB_GETCURSEL, 0, 0) != SCOPE_FOLDER { return }
+    let v = a.take_view()
+    let m = std.hot.box_take<std.ReadMap>(a.f.map)
+    match try index.Index.open(m.view_of()) {
+        .Ok(ix) => a.fit_scope(ix, v.overlay, path)
+        .Err(_) => {}
+    }
+    std.hot.box_put<std.ReadMap>(a.f.map, move m)
+    a.put_view(move v)
+}
+
+/// Puts the items that match in `out`. With `narrow`, the items on screen are the only candidates.
+priv fn find_names(ix: index.Index, v: View, q: index.Query, scope: Option<index.Scope>, narrow: bool, mut out: Vec<u32>) needs { std.tasks.Tasks } {
+    if narrow && v.found.len() < NARROW_LIMIT { index.search_within(ix, v.overlay, q, scope, v.found, mut out) } else { index.search_into(ix, v.overlay, q, scope, mut out) }
+}
+
 /// Runs the search in the box. `again` keeps the selection and place, for results that changed by
 /// themselves.
 pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, std.tasks.Tasks } {
@@ -185,28 +238,24 @@ pub fn App.run_search(mut a: App, again: bool) needs { Ui, Sys, winapi.Kernel, s
     let keep = if again { a.selected_items() } else { [] }
     let v = a.take_view()
     let m = std.hot.box_take<std.ReadMap>(a.f.map)
-    let before = v.found.len()
     let same = false
     match try index.Index.open(m.view_of()) {
         .Err(_) => {}
         .Ok(ix) => {
-            let known = path.len() == 0
-            if !known {
-                if a.names.scope is .Some(s) { known = s.version == a.names.folders_version && model.same_path(s.path, path) }
-            }
-            if !known {
-                let scope = index.Scope.of(ix, v.overlay, index.find_path(ix, v.overlay, path))
-                a.names.scope = .Some(Inside { path: path.clone(), version: a.names.folders_version, scope: move scope })
-            }
+            if path.len() > 0 { a.fit_scope(ix, v.overlay, path) }
             let narrow = false
             if a.names.asked is .Some(asked) {
                 narrow = v.searching && asked.version == v.overlay.version && model.same_path(asked.inside, path) && query.narrows(asked.query)
             }
-            let scope: Option<index.Scope> = .None
-            if path.len() > 0 { if a.names.scope is .Some(s) { scope = .Some(s.scope.clone()) } }
-            let hits = if narrow && before < ix.count / 4 { index.search_within(ix, v.overlay, query, scope, v.found) } else { index.search(ix, v.overlay, query, scope) }
+            let hits = std.mem.take(mut v.spare)
+            if path.len() == 0 {
+                find_names(ix, v, query, .None, narrow, mut hits)
+            } else if a.names.scope is .Some(s) {
+                find_names(ix, v, query, s.scope, narrow, mut hits)
+            }
             if a.names.order is .Some(o) { hits = index.rank(ix, v.overlay, hits, o.by, o.down) }
             same = again && hits == v.found
+            v.spare = move v.found
             v.found = move hits
             v.searching = true
             v.seeking = false

@@ -1,0 +1,100 @@
+/// `fx --bench-ui FILE` times the real window on the real index and writes what it measured to
+/// FILE: how long the start takes, and how long from each key press to the results being drawn.
+namespace app
+
+/// When the parts of the start were done, in milliseconds since Windows started the program.
+pub struct Timing { file: str, shown: u64 = 0, listed: u64 = 0, ready: u64 = 0 }
+
+const WORDS: [str; 12] = ["index", "report", "e", "a1", "photo 2024", ".dll", "config json", "system32", "readme.md", "nothing-like-this", "s", "node_modules"]
+const ROUNDS: u64 = 4
+
+/// Milliseconds since this program was started.
+pub fn age_ms() -> u64 needs { Sys } {
+    let born = FileTime { low: 0, high: 0 }
+    let a = FileTime { low: 0, high: 0 }
+    let b = FileTime { low: 0, high: 0 }
+    let c = FileTime { low: 0, high: 0 }
+    let now = FileTime { low: 0, high: 0 }
+    let _ = Sys.process_times(Sys.this_process(), mut born, mut a, mut b, mut c)
+    Sys.time_now(mut now)
+    (ticks(now) - ticks(born)) / 10_000
+}
+
+priv fn ticks(t: FileTime) -> u64 { (t.high.to_u64() << 32) | t.low.to_u64() }
+
+/// Notes when the window became useful. Returns true once everything is ready to be timed.
+pub fn App.time_start(mut a: App) -> bool needs { Ui, Sys } {
+    let .Some(t) = a.timing.clone() else { return false }
+    if t.listed == 0 && a.going is .None && a.tabs.len() > 0 {
+        let _ = Ui.update(a.f.list)
+        t.listed = age_ms()
+    }
+    if t.ready == 0 && a.names.ready() && a.names.next_look > 0 { t.ready = age_ms() }
+    a.timing = .Some(t.clone())
+    t.listed > 0 && t.ready > 0
+}
+
+/// Types words into the search box, one key at a time, and closes the window.
+pub fn App.bench_ui(mut a: App) needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(t) = a.timing.clone() else { return }
+    let _ = Ui.send(a.f.scope, CB_SETCURSEL, SCOPE_ALL.to_u64(), 0)
+    // In front of everything, as drawing is skipped when the window is covered.
+    let _ = Ui.place(a.f.top, 0xFFFF_FFFF_FFFF_FFFF, 0, 0, 0, 0, 0x13)
+    let all: Vec<u64> = []
+    let unseen: u64 = 0
+    let slow: Vec<(u64, str)> = []
+    for _ in 0..ROUNDS {
+        for word in WORDS {
+            let letters = std.bytes.of_str(word)
+            for i in 0..letters.len() {
+                let drawn = a.draws()
+                let took = a.time_key(letters[i].to_u64())
+                if a.row_count() > 0 && a.draws() == drawn { unseen += 1 }
+                all.push(took)
+                slow.push((took, word[0..i + 1].clone()))
+            }
+            // The same keys back again, as when a word is corrected.
+            for _ in letters { all.push(a.time_key(8)) }
+        }
+    }
+    all.sort_u64()
+    slow.sort_by { x, y => y.0.cmp(x.0) }
+    let n = all.len()
+    let under: u64 = 0
+    for x in all { if x < 16_000 { under += 1 } }
+    // The first letter typed after "This folder" was chosen, in a large folder.
+    let inside = ""
+    let _ = Ui.send(a.f.scope, CB_SETCURSEL, SCOPE_FOLDER.to_u64(), 0)
+    a.names.next_scope = 0
+    a.follow_names()
+    for word in ["e", "in", "report"] {
+        let first = a.time_key(std.bytes.of_str(word)[0].to_u64())
+        inside.push("  \"${word[0..1].clone()}\" ${ms(first)}")
+        for i in 1..std.bytes.of_str(word).len() { let _ = a.time_key(std.bytes.of_str(word)[i].to_u64()) }
+        for _ in std.bytes.of_str(word) { let _ = a.time_key(8) }
+    }
+    let out = "start: window shown after ${t.shown} ms, folder on screen after ${t.listed} ms, index ready after ${t.ready} ms\n"
+    out.push("key press to results drawn, $n presses: middle ${ms(all[n / 2])}, 95% within ${ms(all[n * 95 / 100])}, slowest ${ms(all[n - 1])}, ${under * 1000 / n / 10}.${under * 1000 / n % 10}% under 16 ms\n")
+    out.push("slowest:")
+    for i in 0..6 { out.push("  \"${slow[i * ROUNDS].1}\" ${ms(slow[i * ROUNDS].0)}") }
+    out.push("\n")
+    out.push("first letter in \"This folder\":$inside\n")
+    if unseen > 0 { out.push("not valid: the window was covered or the screen off for $unseen presses, so nothing was drawn\n") }
+    let _ = try winapi.write_file(t.file, std.bytes.of_str(out))
+    a.timing = .None
+    let _ = Ui.destroy(a.f.top)
+}
+
+priv fn ms(us: u64) -> str { "${us / 1000}.${us % 1000 / 100} ms" }
+
+/// One key into the search box, up to the end of drawing, in microseconds.
+priv fn App.time_key(mut a: App, key: u64) -> u64 needs { std.Unsafe, Ui, Sys, Com, winapi.Kernel, std.tasks.Tasks } {
+    let begun = std.perf.now_ns()
+    let _ = Ui.send(a.f.search, 0x102, key, 1)
+    a.settle()
+    let _ = Ui.update(a.f.list)
+    let _ = Ui.flush()
+    (std.perf.now_ns() - begun) / 1000
+}
+
+priv fn App.draws(a: App) -> u64 { std.hot.with_box<View, u64>(a.f.view) { v => v.draws } }

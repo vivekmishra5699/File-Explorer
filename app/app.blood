@@ -56,7 +56,7 @@ pub struct App {
     hidden: bool = false
     system: bool = false
     layout: Option<Layout> = .None
-    widths: Vec<Vec<i32>> = [[340, 135, 170, 95], [260, 150, 100, 110], [300, 400, 135, 150, 95]]
+    widths: Vec<Vec<i32>> = [[340, 135, 170, 95], [260, 150, 100, 110], [245, 280, 135, 110, 72]]
     dragging: bool = false
     last_focus: u64 = 0
     /// How to undo what was done, newest last.
@@ -74,6 +74,8 @@ pub struct App {
     cut_pasted: u32 = 0
     names: Names
     seek: Seeking
+    /// Set while the window times itself.
+    timing: Option<Timing> = .None
 }
 
 const MS: u64 = 1_000_000
@@ -147,23 +149,44 @@ pub fn App.select_only(a: App, row: u64) needs { Ui } {
     let _ = Ui.send(a.f.list, LVM_ENSUREVISIBLE, row, 0)
 }
 
-/// Gives the list the columns that go with what it shows.
+/// Gives the list the columns that go with what it shows. Leaves it empty and not drawing.
 priv fn App.use_layout(mut a: App, now: Layout) needs { Ui, Sys } {
-    if a.layout == .Some(now) { return }
     a.save_widths()
     let columns: Vec<model.Column> = match now {
         .Folder => [.Name, .Modified, .Type, .Size]
         .Drives => [.Name, .Type, .Total, .Free]
         .Found => [.Name, .Place, .Modified, .Type, .Size]
     }
-    while Ui.send(a.f.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
     let widths = a.widths[layout_slot(now)].clone()
+    // This runs on the first letter of every search, so it has to be quick. Columns in both layouts
+    // stay, nothing is drawn in between, and the list is empty: Windows goes through every row when
+    // a column is taken out.
+    let _ = Ui.send(a.f.list, WM_SETREDRAW, 0, 0)
+    // WM_HSCROLL with SB_LEFT: the new columns are seen from the first one on.
+    let _ = Ui.send(a.f.list, 0x114, 6, 0)
+    let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, 0, 0)
+    let have = std.hot.with_box<View, Vec<model.Column>>(a.f.view) { v => v.columns.clone() }
+    if a.layout is .None { have.clear() }
     for i in 0..columns.len() {
+        while i < have.len() && !columns.contains(have[i]) {
+            let _ = Ui.send(a.f.list, LVM_DELETECOLUMN, i, 0)
+            let _ = try have.remove(i)
+        }
+        let width = a.f.px(widths[i])
+        if i < have.len() && have[i] == columns[i] {
+            let _ = Ui.send(a.f.list, LVM_SETCOLUMNWIDTH, i, width.to_i64())
+            continue
+        }
         let text = pin(winapi.wide(column_title(columns[i])))
         let right = columns[i] is .Size | .Total | .Free
         // LVCF_FMT | LVCF_WIDTH | LVCF_TEXT
-        let _ = Ui.send_column(a.f.list, LVM_INSERTCOLUMNW, i, ListColumn { mask: 7, fmt: if right { 1 } else { 0 }, cx: a.f.px(widths[i]), text })
+        let _ = Ui.send_column(a.f.list, LVM_INSERTCOLUMNW, i, ListColumn { mask: 7, fmt: if right { 1 } else { 0 }, cx: width, text })
         unpin(text)
+        let _ = try have.insert(i, columns[i])
+    }
+    while have.len() > columns.len() {
+        let _ = Ui.send(a.f.list, LVM_DELETECOLUMN, columns.len(), 0)
+        let _ = try have.pop()
     }
     std.hot.with_box_mut<View, ()>(a.f.view) { mut v => v.columns = columns.clone() }
     a.layout = .Some(now)
@@ -208,10 +231,12 @@ pub fn App.show_order(a: App, order: Option<model.Order>) needs { Ui } {
 
 /// Tells the list how many rows there are and paints them.
 pub fn App.recount(mut a: App, layout: Layout) needs { Ui, Sys } {
-    a.use_layout(layout)
+    let changed = a.layout != .Some(layout)
+    if changed { a.use_layout(layout) }
     let n = a.row_count()
     // LVSICF_NOSCROLL
     let _ = Ui.send(a.f.list, LVM_SETITEMCOUNT, n, 2)
+    if changed { let _ = Ui.send(a.f.list, WM_SETREDRAW, 1, 0) }
     let _ = Ui.invalidate(a.f.list, 0, 0)
 }
 
@@ -824,6 +849,7 @@ pub fn App.hear(mut a: App, move n: News) needs { Ui, Sys } {
         }
         .Failed { text } => a.complain(text)
         .Found { serial, got, done } => a.sought(serial, got, done)
+        .Letters { generation, letters } => a.learn_letters(generation, move letters)
         .Operated { op, outcome, undoing } => {
             a.operated(op, outcome, undoing)
             if a.closing && a.busy == 0 { let _ = Ui.destroy(a.f.top) }
@@ -896,7 +922,11 @@ priv fn App.handle(mut a: App, e: Event) needs { std.Unsafe, Ui, Sys, Com, winap
             if e.a == 0 { a.last_focus = Ui.focus() } else if a.last_focus != 0 { let _ = Ui.set_focus(a.last_focus) }
             a.check_cut()
         }
-        .SearchTyped | .ScopePicked => a.run_search(false)
+        .SearchTyped => a.run_search(false)
+        .ScopePicked => {
+            a.names.next_scope = 0
+            a.run_search(false)
+        }
         .NameOpened => a.mark_stem(e.a.to_u64())
         .Renamed => a.renamed(e.a.to_u64(), e.text)
         .MenuWanted => a.menu_wanted(e.a.to_u64(), e.b.to_i32(), e.c.to_i32())

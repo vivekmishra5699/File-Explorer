@@ -1,0 +1,75 @@
+/// Which letters every snapshot name has, in one number per name, so that a search can pass over
+/// most names without reading them.
+namespace index
+
+/// Letters without a bit of their own share this one.
+const OTHER_LETTERS: u64 = 63
+const COMMON: [u8; 26] = [46, 95, 45, 32, 40, 41, 126, 123, 125, 36, 64, 43, 44, 61, 38, 33, 35, 37, 91, 93, 39, 94, 96, 59, 42, 63]
+
+/// The bit for one letter, the same for upper and lower case.
+priv fn letter_bit(b: u8) -> u64 {
+    let c = fold_byte(b)
+    if c >= 'a' && c <= 'z' { return 1u64 << (c - 'a').to_u64() }
+    if c >= '0' && c <= '9' { return 1u64 << (c - '0' + 26).to_u64() }
+    for i in 0..COMMON.len() { if COMMON[i] == c { return 1u64 << (36 + i) } }
+    1u64 << OTHER_LETTERS
+}
+
+/// The letters of every name in the snapshot, in entry order.
+pub fn letters_of(ix: Index) -> Vec<u64> {
+    let bits: Vec<u64> = [letter_bit(b.to_u8()) for b in 0..256u64]
+    let out: Vec<u64> = Vec.with_capacity(ix.count)
+    let hay = ix.names
+    for e in 0..ix.count {
+        let set: u64 = 0
+        for i in ix.start(e)..ix.start(e + 1) - 1 { set = set | bits[hay[i].to_u64()] }
+        out.push(set)
+    }
+    out
+}
+
+/// The letters a name must have to match every term.
+priv fn Query.letters(q: Query) -> u64 {
+    let set: u64 = 0
+    for t in q.terms { for b in t.needle { set = set | letter_bit(b) } }
+    set
+}
+
+/// Snapshot entries in one tile that match every term, using `letters_of`. `lead` is the term with
+/// the longest needle.
+fn scan_by_letters(ix: Index, o: Overlay, q: Query, lead: u64, scope: Option<Scope>, t: Tile) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let sets: [u64] = o.letters
+    let dead: [u64] = o.dead
+    let want = q.letters()
+    let needle: [u8] = q.terms[lead].needle
+    let plain = q.terms.len() == 1 && !q.terms[0].glob
+    if plain && needle.len() == 1 && want != 1u64 << OTHER_LETTERS {
+        // Having the letter is all there is to it.
+        out = Vec.with_capacity(t.to - t.from)
+        for e in t.from..t.to { if (sets[e] & want) != 0 && !is_dead(dead, e) && in_scope(ix, scope, e) { out.push(e.to_u32()) } }
+        return out
+    }
+    // Where many names have the letters, reading all of them in one go is faster.
+    let likely: u64 = 0
+    let looked: u64 = 0
+    let s = t.from
+    while s < t.to {
+        if (sets[s] & want) == want { likely += 1 }
+        looked += 1
+        s += 64
+    }
+    if needle.len() > 0 && likely * 4 > looked { return scan_tile(ix, dead, q, lead, scope, t) }
+    if needle.len() == 0 {
+        for e in t.from..t.to { if !is_dead(dead, e) && q.fits(ix.name(e)) && in_scope(ix, scope, e) { out.push(e.to_u32()) } }
+        return out
+    }
+    let l = Letters.of(needle)
+    let sure = plain && needle.len() <= 2
+    for e in t.from..t.to {
+        if (sets[e] & want) != want || !l.are_in(ix.names, ix.start(e), ix.start(e + 1) - 1) { continue }
+        if is_dead(dead, e) || !in_scope(ix, scope, e) { continue }
+        if sure || q.fits(ix.name(e)) { out.push(e.to_u32()) }
+    }
+    out
+}

@@ -135,9 +135,12 @@ pub struct Extra {
     size: u64
     mtime: u64
     name: Vec<u8>
-    folded: Vec<u8>
     alive: bool
 }
+
+/// Where the lower-case name of an extra is in `Overlay.text`.
+@derive(Copy)
+pub struct Span { at: u32, len: u32, alive: bool, placed: bool }
 
 /// Everything that changed since the snapshot was written.
 pub struct Overlay {
@@ -146,6 +149,16 @@ pub struct Overlay {
     dead_count: u64
     extras: Vec<Extra>
     alive_extras: u64
+    /// The lower-case names of the extras in one block, and where each one is, to search them fast.
+    text: Vec<u8>
+    spans: Vec<Span>
+    /// The extras in name order, and how many snapshot entries come before each.
+    order: Vec<u32>
+    slots: Vec<u32>
+    /// Extras that `settle` still has to put in order.
+    loose: Vec<u32>
+    /// `letters_of` the snapshot, for faster searches. Empty until someone has worked it out.
+    letters: Vec<u64>
     /// Files the overlay speaks for, with their names' places in `extras`.
     files: Map<u64, Vec<u32>>
     /// Goes up with every batch, so callers can tell when results are out of date.
@@ -155,6 +168,7 @@ pub struct Overlay {
 pub fn Overlay.new(count: u64) -> Overlay {
     Overlay {
         dead: Vec.filled(count / 64 + 1, 0), dead_count: 0, extras: [], alive_extras: 0
+        text: [], spans: [], order: [], slots: [], loose: [], letters: []
         files: Map.new(), version: 0
     }
 }
@@ -164,12 +178,22 @@ pub fn is_dead(dead: [u64], e: u64) -> bool { ((dead[e >> 6] >> (e & 63)) & 1) !
 
 pub fn file_key(volume: u32, record: u32) -> u64 { (volume.to_u64() << 32) | record.to_u64() }
 
-pub fn Overlay.apply(mut o: Overlay, ix: Index, b: Batch) {
-    for c in b.changes { o.apply_one(ix, b.volume, c) }
+/// Takes in one batch. Searches need `settle` first.
+pub fn Overlay.take(mut o: Overlay, ix: Index, b: Batch) {
+    for c in b.changes { o.take_one(ix, b.volume, c) }
     o.version += 1
 }
 
-priv fn Overlay.apply_one(mut o: Overlay, ix: Index, volume: u32, c: Change) {
+pub fn Overlay.apply(mut o: Overlay, ix: Index, b: Batch) needs { std.tasks.Tasks } {
+    o.take(ix, b)
+    o.settle(ix)
+}
+
+/// The lower-case name of an extra.
+@inline(always)
+pub fn Overlay.folded(o: Overlay, i: u64) -> [u8] from { o } { o.text[o.spans[i].at.to_u64()..o.spans[i].at.to_u64() + o.spans[i].len.to_u64()] }
+
+priv fn Overlay.take_one(mut o: Overlay, ix: Index, volume: u32, c: Change) {
     for e in ix.entries_of(volume, c.record) {
         let word = e.to_u64() >> 6
         let bit: u64 = 1 << (e.to_u64() & 63)
@@ -182,19 +206,23 @@ priv fn Overlay.apply_one(mut o: Overlay, ix: Index, volume: u32, c: Change) {
     let old = o.files.lookup(key) ?? []
     let now: Vec<u32> = []
     for i in 0..c.names.len() {
-        let extra = Extra {
-            volume, record: c.record, parent: c.names[i].parent, attrs: c.attrs, size: c.size, mtime: c.mtime
-            name: c.names[i].name.clone(), folded: fold_name(c.names[i].name), alive: true
-        }
+        let extra = Extra { volume, record: c.record, parent: c.names[i].parent, attrs: c.attrs, size: c.size, mtime: c.mtime, name: c.names[i].name.clone(), alive: true }
         // Files that are written over and over reuse their place, so the overlay stays small.
         if i < old.len() {
             let at = old[i].to_u64()
             if !o.extras[at].alive { o.alive_extras += 1 }
+            let same = o.extras[at].name == extra.name
             o.extras[at] = move extra
+            o.spans[at].alive = true
+            if !same { o.name_changed(at) }
             now.push(old[i])
         } else {
-            now.push(o.extras.len().to_u32())
+            let at = o.extras.len()
+            now.push(at.to_u32())
             o.extras.push(move extra)
+            o.spans.push(Span { at: 0, len: 0, alive: true, placed: true })
+            o.slots.push(0)
+            o.name_changed(at)
             o.alive_extras += 1
         }
     }
@@ -202,10 +230,89 @@ priv fn Overlay.apply_one(mut o: Overlay, ix: Index, volume: u32, c: Change) {
         let at = old[i].to_u64()
         if o.extras[at].alive {
             o.extras[at].alive = false
+            o.spans[at].alive = false
             o.alive_extras -= 1
         }
     }
     o.files.insert(key, move now)
+}
+
+priv fn Overlay.name_changed(mut o: Overlay, i: u64) {
+    let folded = fold_name(o.extras[i].name)
+    o.spans[i].at = o.text.len().to_u32()
+    o.spans[i].len = folded.len().to_u32()
+    o.text.push_bytes(folded)
+    if o.spans[i].placed {
+        o.spans[i].placed = false
+        o.loose.push(i.to_u32())
+    }
+}
+
+const SETTLE_TILE: u64 = 512
+
+/// Puts names that came in since the last time in their place in the order.
+pub fn Overlay.settle(mut o: Overlay, ix: Index) needs { std.tasks.Tasks } {
+    if o.loose.len() == 0 { return }
+    // The first letters as one number decide most comparisons without touching the names.
+    let keyed: Vec<(u64, u32)> = [(sort_key(o.extras[x.to_u64()].name), x) for x in o.loose]
+    o.loose.clear()
+    keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { cmp_folded(o.extras[a.1.to_u64()].name, o.extras[b.1.to_u64()].name) } }
+    let loose: Vec<u32> = [k.1 for k in keyed]
+    let kept: Vec<u32> = [x for x in o.order if o.spans[x.to_u64()].placed]
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < loose.len() {
+        starts.push(at)
+        at += SETTLE_TILE
+    }
+    let slots: Vec<Vec<u32>> = if starts.len() == 1 { [slots_of(ix, o, loose, 0)] } else { std.tasks.par_map_dynamic(starts, 1, { from => slots_of(ix, o, loose, from) }) }
+    for t in 0..slots.len() { for i in 0..slots[t].len() { o.slots[loose[t * SETTLE_TILE + i].to_u64()] = slots[t][i] } }
+
+    let order: Vec<u32> = Vec.with_capacity(kept.len() + loose.len())
+    let from: u64 = 0
+    for x in loose {
+        // Mostly few names come in, so halving beats comparing every name.
+        let lo = from
+        let hi = kept.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if o.comes_before(x, kept[mid]) { hi = mid } else { lo = mid + 1 }
+        }
+        append_part(mut order, kept, from, lo)
+        order.push(x)
+        from = lo
+        o.spans[x.to_u64()].placed = true
+    }
+    append_part(mut order, kept, from, kept.len())
+    o.order = move order
+}
+
+/// Appends `list[from..to]`.
+pub fn append_part(mut out: Vec<u32>, list: Vec<u32>, from: u64, to: u64) {
+    if from == 0 && to == list.len() { out.append_copy(list) } else { for i in from..to { out.push(list[i]) } }
+}
+
+priv fn Overlay.comes_before(o: Overlay, a: u32, b: u32) -> bool {
+    if o.slots[a.to_u64()] != o.slots[b.to_u64()] { return o.slots[a.to_u64()] < o.slots[b.to_u64()] }
+    cmp_folded(o.extras[a.to_u64()].name, o.extras[b.to_u64()].name) == .Less
+}
+
+/// For one tile of names, how many snapshot entries come before each or are equal.
+priv fn slots_of(ix: Index, o: Overlay, loose: Vec<u32>, from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let to = if from + SETTLE_TILE < loose.len() { from + SETTLE_TILE } else { loose.len() }
+    for i in from..to {
+        let name: [u8] = o.extras[loose[i].to_u64()].name
+        // The names are in order, so none comes before the one before it.
+        let lo: u64 = if out.len() > 0 { out[out.len() - 1].to_u64() } else { 0 }
+        let hi = ix.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cmp_folded(ix.name(mid), name) == .Greater { hi = mid } else { lo = mid + 1 }
+        }
+        out.push(lo.to_u32())
+    }
+    out
 }
 
 // ---- looking things up in the snapshot and overlay together ----

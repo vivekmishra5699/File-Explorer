@@ -27,6 +27,11 @@ pub struct Frame {
     inbox: u64 = 0
     /// The shell menu that is open, which draws some of its own items.
     menu: u64 = 0
+    /// For drawing the rows: the list's theme, its icons, their size, and what draws one.
+    theme: u64 = 0
+    icons: u64 = 0
+    icon_size: i32 = 16
+    draw_icon: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -130,7 +135,7 @@ pub fn Frame.split_x(f: Frame, w: i32) -> i32 {
 
 @c_fn("fx_window")
 pub fn window_callback(h: u64, m: u32, w: u64, l: i64) -> i64 {
-    provide { std.Unsafe, Ui, Sys, Com } {
+    provide { std.Unsafe, Ui, Sys, Com, Paint } {
         let state = Ui.get_long(h, -21).to_u64()
         if state == 0 { return Ui.default(h, m, w, l) }
         let f = std.hot.try_with_box<Frame, Frame>(state) { f => f } ?? Frame {}
@@ -201,10 +206,11 @@ priv fn over_split(f: Frame) -> bool needs { Ui } {
     p.y >= r.top && p.y < r.bottom
 }
 
-priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys } {
+priv fn on_notify(f: Frame, at: u64) -> i64 needs { std.Unsafe, Ui, Sys, Paint } {
     let n = std.ffi.Ptr.from_raw<Notice>(at).read()
     if n.from == f.list {
         match n.code {
+            NM_CUSTOMDRAW => return draw_list(f, std.ffi.Ptr.from_raw<DrawNotice>(at).read())
             LVN_GETDISPINFOW => {
                 let ask = std.ffi.Ptr.from_raw<CellAsk>(at).read()
                 with_view(f, mut ask)
@@ -305,7 +311,8 @@ priv fn find_row(f: Frame, find: ListFind) -> i64 needs { Sys } {
 // ---- making the window ----
 
 /// Turns on the modern controls, which the program's built-in manifest doesn't ask for.
-pub fn modern_controls() needs { Ui, Sys } {
+/// Returns the module they are in.
+pub fn modern_controls() -> u64 needs { Ui, Sys } {
     let _ = Ui.set_dpi_aware(-4)
     let from = pin(winapi.wide(r"C:\Windows\System32\shell32.dll"))
     // ACTCTX_FLAG_RESOURCE_NAME_VALID
@@ -313,7 +320,7 @@ pub fn modern_controls() needs { Ui, Sys } {
     unpin(from)
     let cookie: u64 = 0
     if context != winapi.INVALID_HANDLE { let _ = Ui.activate(context, mut cookie) }
-    let _ = Ui.load_library(winapi.wide("comctl32.dll"))
+    Ui.load_library(winapi.wide("comctl32.dll"))
 }
 
 priv fn child(f: Frame, class: str, style: u32, ex: u32, id: u64) -> u64 needs { Ui } {

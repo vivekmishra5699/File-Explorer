@@ -92,26 +92,27 @@ pub fn Query.narrows(q: Query, old: Query) -> bool {
 
 /// The items inside one folder, at any depth.
 pub struct Scope {
-    /// For every item, whether it is that folder or a folder below it.
-    inside: Vec<bool>
+    /// For every folder, whether it is that folder or below it: `INSIDE` or `OUTSIDE`.
+    state: Vec<u8>
+    folder: Up
     /// The drive, when the folder is a drive's root.
     root: Option<u32>
 }
 
 @inline(always)
-priv fn Scope.holds_root(s: Scope, volume: u32) -> bool { if s.root is .Some(v) { v == volume } else { false } }
+fn Scope.holds_root(s: Scope, volume: u32) -> bool { if s.root is .Some(v) { v == volume } else { false } }
 
 /// Whether an item whose parent is `up` is in the scope.
 priv fn Scope.holds(s: Scope, up: Up) -> bool {
     match up {
         .Root(v) => s.holds_root(v)
-        .Folder(f) => f < s.inside.len() && s.inside[f.to_u64()]
+        .Folder(f) => f < s.state.len() && s.state[f.to_u64()] == INSIDE
         .Lost => false
     }
 }
 
 @derive(Copy)
-priv struct Tile { from: u64, to: u64 }
+struct Tile { from: u64, to: u64 }
 
 priv fn tiles(count: u64) -> Vec<Tile> {
     let out: Vec<Tile> = []
@@ -125,10 +126,10 @@ priv fn tiles(count: u64) -> Vec<Tile> {
 }
 
 @inline(always)
-priv fn in_scope(ix: Index, scope: Option<Scope>, e: u64) -> bool {
+fn in_scope(ix: Index, scope: Option<Scope>, e: u64) -> bool {
     if scope is .Some(s) {
         let up = ix.parent(e)
-        if up < ROOT_PARENT { s.inside[up.to_u64()] } else { s.holds_root(up & ~ROOT_PARENT) }
+        if up < ROOT_PARENT { s.state[up.to_u64()] == INSIDE } else { s.holds_root(up & ~ROOT_PARENT) }
     } else {
         true
     }
@@ -140,8 +141,37 @@ priv fn matches_at(hay: [u8], at: u64, needle: [u8]) -> bool {
     true
 }
 
+/// One or two lower-case letters to look for in many names.
+@derive(Copy)
+struct Letters { first: simd<u8, 32>, last: simd<u8, 32>, k: u64, a: u8, b: u8 }
+
+fn Letters.of(needle: [u8]) -> Letters {
+    let k = needle.len() - 1
+    Letters { first: std.simd.u8x32.splat(needle[0]), last: std.simd.u8x32.splat(needle[k]), k, a: needle[0], b: needle[k] }
+}
+
+/// Whether the letters are in `text[from..to]`.
+@inline(always)
+fn Letters.are_in(l: Letters, text: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i + l.k < to {
+        if i + l.k + 32 > text.len() {
+            if fold_byte(text[i]) == l.a && fold_byte(text[i + l.k]) == l.b { return true }
+            i += 1
+            continue
+        }
+        let a = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(text, i))
+        let b = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(text, i + l.k))
+        let mask: u32 = std.simd.boolx32.bitmask((a == l.first) & (b == l.last))
+        // Only what comes before the end of the name counts.
+        if mask != 0 && mask.trailing_zeros().to_u64() < to - l.k - i { return true }
+        i += 32
+    }
+    false
+}
+
 /// Snapshot entries in one tile that match every term. `lead` is the term with the longest needle.
-priv fn scan_tile(ix: Index, dead: [u64], q: Query, lead: u64, scope: Option<Scope>, t: Tile) -> Vec<u32> {
+fn scan_tile(ix: Index, dead: [u64], q: Query, lead: u64, scope: Option<Scope>, t: Tile) -> Vec<u32> {
     let out: Vec<u32> = []
     let needle: [u8] = q.terms[lead].needle
     let simple = q.terms.len() == 1 && !q.terms[0].glob
@@ -153,6 +183,16 @@ priv fn scan_tile(ix: Index, dead: [u64], q: Query, lead: u64, scope: Option<Sco
     }
     let hay = ix.names
     let k = needle.len() - 1
+    if k <= 1 {
+        // Most names have a letter or two like these, so going name by name is faster.
+        let l = Letters.of(needle)
+        out = Vec.with_capacity(t.to - t.from)
+        for e in t.from..t.to {
+            if !l.are_in(hay, ix.start(e), ix.start(e + 1) - 1) || is_dead(dead, e) || !in_scope(ix, scope, e) { continue }
+            if simple || q.fits(ix.name(e)) { out.push(e.to_u32()) }
+        }
+        return out
+    }
     let first = std.simd.u8x32.splat(needle[0])
     let last = std.simd.u8x32.splat(needle[k])
     let end = ix.start(t.to)
@@ -205,16 +245,29 @@ priv fn beyond_ascii(q: Query) -> bool { std.bytes.find_non_ascii(q.whole, 0, q.
 /// Finds every item that matches `q`, best first: names that start with the query, then the rest,
 /// each in name order. `scope` limits the search to one folder.
 pub fn search(ix: Index, o: Overlay, q: Query, scope: Option<Scope>) -> Vec<u32> needs { std.tasks.Tasks } {
-    if q.is_empty() { return [] }
-    let lead = longest_needle(q)
-    let dead: [u64] = o.dead
-    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic(tiles(ix.count), 1, { t => scan_tile(ix, dead, q, lead, scope, t) })
-    finish(ix, o, q, scope, move parts)
+    let out: Vec<u32> = []
+    search_into(ix, o, q, scope, mut out)
+    out
 }
 
-/// Like `search`, but looks only at `found`, the results of a query that `q` narrows. Nothing may
-/// have changed in between.
-pub fn search_within(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, found: Vec<u32>) -> Vec<u32> needs { std.tasks.Tasks } {
+/// `search` with the results put in `out` in place of what it held. Using one list again and again
+/// saves the time Windows takes to hand out new memory.
+pub fn search_into(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, mut out: Vec<u32>) needs { std.tasks.Tasks } {
+    if q.is_empty() {
+        out.clear()
+        return
+    }
+    let lead = longest_needle(q)
+    let dead: [u64] = o.dead
+    let known = o.letters.len() == ix.count
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic(tiles(ix.count), 1, { t => if known { scan_by_letters(ix, o, q, lead, scope, t) } else { scan_tile(ix, dead, q, lead, scope, t) } })
+    finish(ix, o, q, scope, move parts, mut out)
+}
+
+/// Like `search_into`, but looks only at `found`, the results of a query that `q` narrows. Nothing
+/// may have changed in between. Faster only while `found` is short: a search reads names in the
+/// order they are stored, this one jumps around.
+pub fn search_within(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, found: Vec<u32>, mut out: Vec<u32>) needs { std.tasks.Tasks } {
     let base: Vec<u32> = [e for e in found if e < ix.count]
     base.sort_unstable()
     let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic(tiles(base.len()), 1, { t =>
@@ -222,11 +275,11 @@ pub fn search_within(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, foun
         for i in t.from..t.to { if q.fits(ix.name(base[i].to_u64())) { out.push(base[i]) } }
         out
     })
-    finish(ix, o, q, scope, move parts)
+    finish(ix, o, q, scope, move parts, mut out)
 }
 
-/// Adds the special cases to the sorted hits in `parts`, then puts everything in rank order.
-priv fn finish(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, move parts: Vec<Vec<u32>>) -> Vec<u32> {
+/// Adds the special cases to the sorted hits in `parts`, then puts everything in rank order in `out`.
+priv fn finish(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, move parts: Vec<Vec<u32>>, mut out: Vec<u32>) needs { std.tasks.Tasks } {
     if beyond_ascii(q) {
         let odd = odd_hits(ix, o.dead, q, scope)
         if odd.len() > 0 {
@@ -239,72 +292,153 @@ priv fn finish(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, move parts
     }
     let lo = ix.bound(q.whole, false).to_u32()
     let hi = ix.bound(q.whole, true).to_u32()
-    let total: u64 = 0
-    for p in parts { total += p.len() }
     let front: Vec<u32> = []
     let back: Vec<u32> = []
-    extra_hits(ix, o, q, scope, mut front, mut back)
+    for x in extra_hits(ix, o, q, scope) { if starts_with_folded(o.folded(x.to_u64()), q.whole) { front.push(x) } else { back.push(x) } }
 
-    let out: Vec<u32> = Vec.with_capacity(total + front.len() + back.len())
-    append_range(parts, lo, hi, mut out)
-    if front.len() > 0 { out = merge_extras(ix, o, out, front) }
-    if back.len() == 0 {
-        append_range(parts, 0, lo, mut out)
-        append_range(parts, hi, NO_ENTRY, mut out)
-        return out
-    }
-    let rest: Vec<u32> = Vec.with_capacity(total)
-    append_range(parts, 0, lo, mut rest)
-    append_range(parts, hi, NO_ENTRY, mut rest)
-    out.append_copy(merge_extras(ix, o, rest, back))
-    out
+    let runs: Vec<Run> = []
+    let total: u64 = 0
+    let next: u64 = 0
+    plan_merged(ix, o, parts, lo, hi, front, mut next, mut total, mut runs)
+    plan_extras(ix, front, next, mut total, mut runs)
+    next = 0
+    plan_merged(ix, o, parts, 0, lo, back, mut next, mut total, mut runs)
+    plan_merged(ix, o, parts, hi, NO_ENTRY, back, mut next, mut total, mut runs)
+    plan_extras(ix, back, next, mut total, mut runs)
+
+    if out.len() > total { out.truncate(total) }
+    if out.cap() < total { out = Vec.with_capacity(total + total / 8) }
+    while out.len() < total { out.push(0) }
+    std.tasks.par_for_chunks_mut(mut out, FILL_TILE, { i, mut chunk => fill_runs(parts, runs, i * FILL_TILE, mut chunk) })
 }
 
-/// Appends the hits from `lo` up to `hi`. Every part is sorted, and so are the parts in order.
-priv fn append_range(parts: Vec<Vec<u32>>, lo: u32, hi: u32, mut out: Vec<u32>) {
-    for p in parts {
-        if p.len() == 0 || p[p.len() - 1] < lo || p[0] >= hi { continue }
-        if p[0] >= lo && p[p.len() - 1] < hi {
-            out.append_copy(p)
+/// Results one thread puts in place at a time.
+const FILL_TILE: u64 = 65_536
+
+/// Hits that go next to each other in the results, from `at` on: a piece of one part, or one extra.
+@derive(Copy)
+priv struct Run { at: u32, len: u32, part: u32, from: u32 }
+
+/// Copies the results from number `begin` on into `chunk`.
+priv fn fill_runs(parts: Vec<Vec<u32>>, runs: Vec<Run>, begin: u64, mut chunk: [u32]) {
+    // The last run that starts at or before `begin`.
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid].at.to_u64() <= begin { lo = mid } else { hi = mid }
+    }
+    let done: u64 = 0
+    while done < chunk.len() {
+        let r = runs[lo]
+        lo += 1
+        let skip = begin + done - r.at.to_u64()
+        if r.part == NO_ENTRY {
+            chunk[done] = r.from
+            done += 1
             continue
         }
-        for e in p { if e >= lo && e < hi { out.push(e) } }
+        let left = r.len.to_u64() - skip
+        let n = if left < chunk.len() - done { left } else { chunk.len() - done }
+        let from = r.from.to_u64() + skip
+        std.slice.copy_from(mut chunk[done..done + n], parts[r.part.to_u64()].view_of()[from..from + n])
+        done += n
     }
 }
 
-/// Matching extras in name order: those that start with the query in `front`, the others in `back`.
-priv fn extra_hits(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, mut front: Vec<u32>, mut back: Vec<u32>) {
-    for i in 0..o.extras.len() {
-        if !o.extras[i].alive || !q.fits(o.extras[i].folded) { continue }
-        let item = (ix.count + i).to_u32()
-        if scope is .Some(s) {
-            if !s.holds(item_parent(ix, o, item)) { continue }
-        }
-        if starts_with_folded(o.extras[i].folded, q.whole) { front.push(item) } else { back.push(item) }
+/// The first place from `from` on in a sorted list that isn't below `limit`.
+priv fn first_from(list: [u32], from: u64, limit: u32) -> u64 {
+    let step: u64 = 1
+    let lo = from
+    while lo + step <= list.len() && list[lo + step - 1] < limit {
+        lo += step
+        step *= 2
     }
-    front.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }
-    back.sort_by { a, b => cmp_folded(item_name(ix, o, a), item_name(ix, o, b)) }
+    let hi = if lo + step < list.len() { lo + step } else { list.len() }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] < limit { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
-/// Merges sorted extras into sorted entries. There are few extras, so each finds its place by
-/// halving instead of comparing every name.
-priv fn merge_extras(ix: Index, o: Overlay, base: Vec<u32>, extras: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(base.len() + extras.len())
-    let from: u64 = 0
-    for x in extras {
-        let name = item_name(ix, o, x)
-        let lo = from
-        let hi = base.len()
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if cmp_folded(ix.name(base[mid].to_u64()), name) == .Greater { hi = mid } else { lo = mid + 1 }
+/// Plans the hits from `lo` up to `hi`, with the extras from `next` on in their places among them.
+/// Every part is sorted, and so are the parts in order. Extras that come after are left.
+priv fn plan_merged(ix: Index, o: Overlay, parts: Vec<Vec<u32>>, lo: u32, hi: u32, extras: Vec<u32>, mut next: u64, mut total: u64, mut runs: Vec<Run>) {
+    for i in 0..parts.len() {
+        let p: [u32] = parts[i]
+        if p.len() == 0 || p[p.len() - 1] < lo || p[0] >= hi { continue }
+        let at = if p[0] >= lo { 0 } else { first_from(p, 0, lo) }
+        let end = if p[p.len() - 1] < hi { p.len() } else { first_from(p, at, hi) }
+        if at == end { continue }
+        while next < extras.len() {
+            let slot = o.slots[extras[next].to_u64()]
+            if slot > p[end - 1] { break }
+            let to = first_from(p[0..end], at, slot)
+            plan_part(i, at, to, mut total, mut runs)
+            runs.push(Run { at: total.to_u32(), len: 1, part: NO_ENTRY, from: (ix.count + extras[next].to_u64()).to_u32() })
+            total += 1
+            next += 1
+            at = to
         }
-        for i in from..lo { out.push(base[i]) }
-        out.push(x)
-        from = lo
+        plan_part(i, at, end, mut total, mut runs)
     }
-    for i in from..base.len() { out.push(base[i]) }
+}
+
+priv fn plan_part(part: u64, from: u64, to: u64, mut total: u64, mut runs: Vec<Run>) {
+    if from == to { return }
+    runs.push(Run { at: total.to_u32(), len: (to - from).to_u32(), part: part.to_u32(), from: from.to_u32() })
+    total += to - from
+}
+
+/// Plans the extras from `next` on.
+priv fn plan_extras(ix: Index, extras: Vec<u32>, next: u64, mut total: u64, mut runs: Vec<Run>) {
+    for i in next..extras.len() {
+        runs.push(Run { at: total.to_u32(), len: 1, part: NO_ENTRY, from: (ix.count + extras[i].to_u64()).to_u32() })
+        total += 1
+    }
+}
+
+const EXTRA_TILE: u64 = 4096
+
+/// The extras that match, by their number, in name order.
+priv fn extra_hits(ix: Index, o: Overlay, q: Query, scope: Option<Scope>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < o.order.len() {
+        starts.push(at)
+        at += EXTRA_TILE
+    }
+    let parts: Vec<Vec<u32>> = if starts.len() <= 1 { [scan_extras(ix, o, q, scope, 0)] } else { std.tasks.par_map_dynamic(starts, 1, { from => scan_extras(ix, o, q, scope, from) }) }
+    let out: Vec<u32> = []
+    for p in parts { out.append_copy(p) }
     out
+}
+
+priv fn scan_extras(ix: Index, o: Overlay, q: Query, scope: Option<Scope>, from: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let to = if from + EXTRA_TILE < o.order.len() { from + EXTRA_TILE } else { o.order.len() }
+    let lead: [u8] = q.terms[longest_needle(q)].needle
+    if lead.len() == 0 {
+        for i in from..to {
+            let x = o.order[i].to_u64()
+            if o.spans[x].alive && q.fits(o.folded(x)) && extra_in_scope(ix, o, scope, x) { out.push(o.order[i]) }
+        }
+        return out
+    }
+    // The first two letters rule out most names before the slow, exact check.
+    let l = Letters.of(if lead.len() > 2 { lead[0..2] } else { lead })
+    for i in from..to {
+        let x = o.order[i].to_u64()
+        let s = o.spans[x]
+        if !s.alive || !l.are_in(o.text, s.at.to_u64(), s.at.to_u64() + s.len.to_u64()) { continue }
+        if q.fits(o.folded(x)) && extra_in_scope(ix, o, scope, x) { out.push(o.order[i]) }
+    }
+    out
+}
+
+priv fn extra_in_scope(ix: Index, o: Overlay, scope: Option<Scope>, x: u64) -> bool {
+    if scope is .Some(s) { s.holds(item_parent(ix, o, (ix.count + x).to_u32())) } else { true }
 }
 
 // ---- folders ----
@@ -337,13 +471,27 @@ priv fn find_child(ix: Index, o: Overlay, parent: Up, name: [u8]) -> Up {
         if !is_dead(o.dead, e) && item_parent(ix, o, e.to_u32()) == parent { return .Folder(e.to_u32()) }
         e += 1
     }
-    let full = fold_name(name)
-    for i in 0..o.extras.len() {
-        if !o.extras[i].alive || o.extras[i].folded != full { continue }
-        let item = (ix.count + i).to_u32()
-        if item_parent(ix, o, item) == parent { return .Folder(item) }
+    if std.bytes.find_non_ascii(name, 0, name.len()) == name.len() {
+        // The extras with this name are next to each other.
+        let lo: u64 = 0
+        let hi = o.order.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cmp_folded(o.extras[o.order[mid].to_u64()].name, folded) == .Less { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < o.order.len() && cmp_folded(o.extras[o.order[lo].to_u64()].name, folded) == .Equal {
+            if o.is_child(ix, o.order[lo].to_u64(), parent) { return .Folder((ix.count + o.order[lo].to_u64()).to_u32()) }
+            lo += 1
+        }
+        return .Lost
     }
+    let full = fold_name(name)
+    for i in 0..o.extras.len() { if o.folded(i) == full && o.is_child(ix, i, parent) { return .Folder((ix.count + i).to_u32()) } }
     .Lost
+}
+
+priv fn Overlay.is_child(o: Overlay, ix: Index, i: u64, parent: Up) -> bool {
+    o.extras[i].alive && item_parent(ix, o, (ix.count + i).to_u32()) == parent
 }
 
 const UNKNOWN: u8 = 0
@@ -352,28 +500,34 @@ const INSIDE: u8 = 2
 
 /// Works out which folders are below `folder`, so a search can stay inside it.
 pub fn Scope.of(ix: Index, o: Overlay, folder: Up) -> Scope {
+    let s = Scope { state: [], folder, root: if folder is .Root(v) { .Some(v) } else { .None } }
+    s.grow(ix, o)
+    s
+}
+
+/// Takes in folders that were added since. After a move the scope has to be worked out again.
+pub fn Scope.grow(mut s: Scope, ix: Index, o: Overlay) {
+    let begin = s.state.len()
     let n = ix.count + o.extras.len()
-    let state: Vec<u8> = Vec.filled(n, UNKNOWN)
+    if begin == 0 { s.state = Vec.filled(n, UNKNOWN) } else { while s.state.len() < n { s.state.push(UNKNOWN) } }
     let trail: Vec<u32> = []
-    for item in 0..n {
-        if state[item] != UNKNOWN { continue }
+    for item in begin..n {
+        if s.state[item] != UNKNOWN { continue }
         if !item_is_folder(ix, o, item.to_u32()) { continue }
         trail.clear()
         let at: Up = now_at(ix, o, item.to_u32())
         let answer = OUTSIDE
         trail.push(item.to_u32())
         loop {
-            if at == folder { answer = INSIDE; break }
+            if at == s.folder { answer = INSIDE; break }
             let .Folder(f) = at else { break }
-            if state[f.to_u64()] != UNKNOWN && f != item { answer = state[f.to_u64()]; break }
+            if s.state[f.to_u64()] != UNKNOWN && f != item { answer = s.state[f.to_u64()]; break }
             if trail.len() > 1024 { break }
             trail.push(f)
             at = item_parent(ix, o, f)
         }
-        for t in trail { state[t.to_u64()] = answer }
+        for t in trail { s.state[t.to_u64()] = answer }
     }
-    let root: Option<u32> = if folder is .Root(v) { .Some(v) } else { .None }
-    Scope { inside: [s == INSIDE for s in state], root }
 }
 
 /// Whether applying `b` can change what `q` finds or how it reads: a file in it has a matching name
@@ -385,24 +539,19 @@ pub fn Query.touched_by(q: Query, ix: Index, o: Overlay, b: Batch) -> bool {
             if !is_dead(o.dead, e.to_u64()) && q.fits(fold_name(ix.name(e.to_u64()))) { return true }
         }
         if o.files.get_view(file_key(b.volume, c.record)) is .Some(places) {
-            for p in places { if o.extras[p.to_u64()].alive && q.fits(o.extras[p.to_u64()].folded) { return true } }
+            for p in places { if o.extras[p.to_u64()].alive && q.fits(o.folded(p.to_u64())) { return true } }
         }
     }
     false
 }
 
-/// Whether a batch adds, moves or removes folders, so that a `Scope` has to be worked out again.
+/// Whether a batch puts a folder in another place, so that a `Scope` has to be worked out again. For
+/// new and renamed folders it only has to `grow`, and what was in a deleted one is gone as well.
 pub fn moves_folders(ix: Index, o: Overlay, b: Batch) -> bool {
     for c in b.changes {
-        if c.names.len() > 0 && (c.attrs & ATTR_DIRECTORY) == 0 { continue }
-        let now = item_of_file(ix, o, b.volume, c.record)
-        if now is .Folder(item) {
-            if !item_is_folder(ix, o, item) { continue }
-            // Changes inside a folder touch its time only: the name and place stay.
-            if c.names.len() == 1 && c.names[0].name == item_name(ix, o, item) && parent_record(ix, o, item) == .Some(c.names[0].parent) { continue }
-            return true
-        }
-        if c.names.len() > 0 { return true }
+        if c.names.len() == 0 || (c.attrs & ATTR_DIRECTORY) == 0 { continue }
+        let .Folder(item) = item_of_file(ix, o, b.volume, c.record) else { continue }
+        if !item_is_folder(ix, o, item) || parent_record(ix, o, item) != .Some(c.names[0].parent) { return true }
     }
     false
 }
@@ -456,7 +605,7 @@ pub fn rank(ix: Index, o: Overlay, found: Vec<u32>, by: Rank, down: bool) -> Vec
 /// Where a name comes among all names. Entries are stored in that order already.
 priv fn name_rank(ix: Index, o: Overlay, item: u32) -> u64 {
     if item < ix.count { return item.to_u64() * 2 + 1 }
-    ix.bound(fold_ascii(item_name(ix, o, item)), false) * 2
+    o.slots[item.to_u64() - ix.count].to_u64() * 2
 }
 
 /// The first eight letters of the extension.
